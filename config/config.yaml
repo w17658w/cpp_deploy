@@ -14,10 +14,10 @@ arduino_baud: 115200
 # ---- 控制节拍 ----
 control_hz: 1.0                   # 推理/发动作频率（训练时 ACTION_REPEAT=8 x 0.125s = 1Hz）
 imu_read_hz: 50                   # IMU 读取线程目标刷新频率
+imu_timeout_ms: 500               # 加速度、角速度或角度缺帧超时后跳过策略下发
 
 # ---- 权重 ----
-# 38 维网络（tools/export_weights.py 从 robot6_sac_goal 的 best/checkpoint 导出）
-# 当前为占位：训练侧改成"相对机体系 obs"后需重导，重导前 mlp.load 会因维度不符直接报错
+# 38 维网络。相对路径以当前配置文件的目录为基准。
 weights_path: "../models/actor_goal38.bin"
 
 # ---- 网络维度（与训练一致，一般不改）----
