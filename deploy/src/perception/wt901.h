@@ -17,8 +17,8 @@ struct ImuRaw {
 
 class Wt901 {
 public:
-    // 逐字节喂入，内部状态机解析并校验
-    void feed(uint8_t byte);
+    // 校验通过时返回帧类型，否则返回 0。串口有字节不等于收到新测量。
+    uint8_t feed(uint8_t byte);
 
     // ---- 量程注入（须在喂数据前设置；默认按 WT9011G4K）----
     void setAccelRange(double g)   { accel_range_g_ = g; }
@@ -32,9 +32,8 @@ public:
     bool ready() const { return got_angle_ && got_gyro_ && got_acc_; }
 
     // ---- 零偏校准 ----
-    void beginCalib(int samples);        // 开始采集零偏样本
-    bool calibDone() const;              // 是否采集够样本
-    void feedCalibSample();              // 采集当前原始值作为零偏样本（由调用方按节拍调用）
+    void beginCalib(int samples);        // 本轮由 feed() 对每个校验通过的角速度帧采样一次
+    bool calibDone() const;              // 样本足够，且本轮三类数据均已到齐
     void applyCalib();                   // 用样本均值计算零偏并启用
 
     // ---- 校正后物理量（rad / rad/s）----

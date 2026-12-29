@@ -8,7 +8,7 @@ int16_t Wt901::s16(const uint8_t* p) {
     return (int16_t)u;
 }
 
-void Wt901::feed(uint8_t byte) {
+uint8_t Wt901::feed(uint8_t byte) {
     switch (st_) {
         case WAIT_HEAD:
             if (byte == 0x55) { buf_[0] = byte; idx_ = 1; st_ = COLLECT; }
@@ -18,11 +18,15 @@ void Wt901::feed(uint8_t byte) {
             if (idx_ >= FRAME_LEN) {   // 收满 11 字节，校验
                 uint8_t sum = 0;
                 for (int i = 0; i < FRAME_LEN - 1; ++i) sum += buf_[i];
-                if (sum == buf_[FRAME_LEN - 1]) parseFrame();
                 st_ = WAIT_HEAD;
+                if (sum == buf_[FRAME_LEN - 1]) {
+                    parseFrame();
+                    return buf_[1];
+                }
             }
             break;
     }
+    return 0;
 }
 
 void Wt901::parseFrame() {
@@ -40,6 +44,13 @@ void Wt901::parseFrame() {
             raw_.wy_dps = s16(&d[2]) / 32768.0 * gyro_range_dps_;
             raw_.wz_dps = s16(&d[4]) / 32768.0 * gyro_range_dps_;
             got_gyro_ = true;
+            // 串口一次读取可能含零帧或多帧。只在收到完整、校验正确的 0x52 帧时计数。
+            if (calib_count_ < calib_samples_) {
+                gx_sum_ += wxRawRadS();
+                gy_sum_ += wyRawRadS();
+                gz_sum_ += wzRawRadS();
+                ++calib_count_;
+            }
             break;
         case 0x53:  // 角度 °
             raw_.roll_deg  = s16(&d[0]) / 32768.0 * angle_range_deg_;
@@ -63,28 +74,25 @@ static double wrapPi(double a) {
 
 // ---- 零偏校准 ----
 void Wt901::beginCalib(int samples) {
+    // 重标定时不能沿用上轮的半帧或就绪标记。
+    st_ = WAIT_HEAD;
+    idx_ = 0;
+    got_angle_ = got_gyro_ = got_acc_ = false;
     calib_samples_ = samples;
     calib_count_ = 0;
     gx_sum_ = gy_sum_ = gz_sum_ = 0;
     calib_on_ = false;
 }
 
-bool Wt901::calibDone() const { return calib_count_ >= calib_samples_; }
-
-void Wt901::feedCalibSample() {
-    if (calibDone() || !got_gyro_) return;
-    gx_sum_ += wxRawRadS();
-    gy_sum_ += wyRawRadS();
-    gz_sum_ += wzRawRadS();
-    ++calib_count_;
+bool Wt901::calibDone() const {
+    return ready() && calib_samples_ > 0 && calib_count_ >= calib_samples_;
 }
 
 void Wt901::applyCalib() {
-    if (calib_count_ > 0) {
-        gx_bias_ = gx_sum_ / calib_count_;
-        gy_bias_ = gy_sum_ / calib_count_;
-        gz_bias_ = gz_sum_ / calib_count_;
-    }
+    if (!calibDone()) return;
+    gx_bias_ = gx_sum_ / calib_count_;
+    gy_bias_ = gy_sum_ / calib_count_;
+    gz_bias_ = gz_sum_ / calib_count_;
     // 初始姿态基准 = 校准完成时的当前角度
     r0_ = raw_.roll_deg  * DEG2RAD;
     p0_ = raw_.pitch_deg * DEG2RAD;
