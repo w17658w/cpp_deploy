@@ -52,6 +52,15 @@ void Wt901::parseFrame() {
     }
 }
 
+// 折到 (-π, π]，与训练端 atan2 的取值域严格一致
+static double wrapPi(double a) {
+    const double PI = 3.14159265358979323846, TWO = 2.0 * PI;
+    a = std::fmod(a, TWO);          // 先压到 (-2π, 2π)
+    if (a <= -PI)      a += TWO;
+    else if (a > PI)   a -= TWO;
+    return a;
+}
+
 // ---- 零偏校准 ----
 void Wt901::beginCalib(int samples) {
     calib_samples_ = samples;
@@ -79,14 +88,18 @@ void Wt901::applyCalib() {
     // 初始姿态基准 = 校准完成时的当前角度
     r0_ = raw_.roll_deg  * DEG2RAD;
     p0_ = raw_.pitch_deg * DEG2RAD;
-    y0_ = raw_.yaw_deg   * DEG2RAD;
+    y0_ = raw_.yaw_deg   * DEG2RAD * yaw_sign_;
     calib_on_ = true;
 }
 
 // ---- 校正后物理量 ----
 double Wt901::rollRad()  const { return (raw_.roll_deg  * DEG2RAD) - r0_; }
 double Wt901::pitchRad() const { return (raw_.pitch_deg * DEG2RAD) - p0_; }
-double Wt901::yawRad()   const { return (raw_.yaw_deg   * DEG2RAD) - y0_; }
+// yaw：先取符号约定、再减开机零点、最后折到 (-π,π]
+//   为什么必须折：IMU 自己输出的是 ±180°（已折过一次），而 y0_ 是开机那一瞬的值。
+//   若开机时 IMU 指向 170°，则只要再转 10° 原始值就翻到 -180°，raw - y0 = -350°，
+//   直接超出训练端 atan2 的 (-π,π] 取值域（网络没见过 |yaw|>π 的样本）。
+double Wt901::yawRad()   const { return wrapPi(raw_.yaw_deg * DEG2RAD * yaw_sign_ - y0_); }
 
 double Wt901::wxRadS() const { return calib_on_ ? wxRawRadS() - gx_bias_ : wxRawRadS(); }
 double Wt901::wyRadS() const { return calib_on_ ? wyRawRadS() - gy_bias_ : wyRawRadS(); }

@@ -24,6 +24,9 @@ public:
     void setAccelRange(double g)   { accel_range_g_ = g; }
     void setGyroRange(double dps)  { gyro_range_dps_ = dps; }
     void setAngleRange(double deg) { angle_range_deg_ = deg; }
+    // yaw 符号：+1 = 逆时针为正（与 Genesis/ROS 绕 z 右手系一致）；-1 = 若实测 WT901 是
+    // 罗盘式顺时针为正，则设 -1 把所有 yaw 统一成训练端的逆时针正
+    void setYawSign(double s) { yaw_sign_ = (s >= 0) ? 1.0 : -1.0; }
 
     // 是否已收到完整角度 + 角速度 + 加速度数据
     bool ready() const { return got_angle_ && got_gyro_ && got_acc_; }
@@ -50,7 +53,7 @@ public:
     // ---- 原始物理量（rad / rad/s，未校正，调试用）----
     double rollRawRad()  const { return raw_.roll_deg  * DEG2RAD; }
     double pitchRawRad() const { return raw_.pitch_deg * DEG2RAD; }
-    double yawRawRad()   const { return raw_.yaw_deg   * DEG2RAD; }
+    double yawRawRad()   const { return raw_.yaw_deg   * DEG2RAD * yaw_sign_; }
     double wxRawRadS()   const { return raw_.wx_dps    * DEG2RAD; }
     double wyRawRadS()   const { return raw_.wy_dps    * DEG2RAD; }
     double wzRawRadS()   const { return raw_.wz_dps    * DEG2RAD; }
@@ -68,6 +71,7 @@ private:
     double accel_range_g_ = 16.0;    // ±16g（手册确认）
     double gyro_range_dps_ = 4000.0; // WT9011G4K ±4000°/s（标准 WT901 为 2000）
     double angle_range_deg_ = 180.0; // X/Z ±180°（Y ±90°，编码刻度统一 180）
+    double yaw_sign_ = 1.0;          // yaw 符号约定（见 setYawSign）
 
     ImuRaw raw_;
     bool got_angle_ = false, got_gyro_ = false, got_acc_ = false;
