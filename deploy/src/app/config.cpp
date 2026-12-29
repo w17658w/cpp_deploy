@@ -2,6 +2,7 @@
 #include "config.h"
 
 #include <fstream>
+#include <filesystem>
 #include <sstream>
 #include <cctype>
 
@@ -17,6 +18,7 @@ void Config::load(const std::string& path) {
     if (!in.is_open())
         throw std::runtime_error("无法打开配置文件: " + path);
 
+    directory_ = std::filesystem::absolute(path).parent_path().string();
     kv_.clear();
     std::string line;
     int lineno = 0;
@@ -59,6 +61,12 @@ const std::string& Config::raw(const std::string& key) const {
 }
 
 std::string Config::getString(const std::string& key) const { return raw(key); }
+
+std::string Config::getPath(const std::string& key) const {
+    const auto& value = raw(key);
+    if (value.empty()) throw std::runtime_error("配置中的路径为空: " + key);
+    return (std::filesystem::path(directory_) / value).lexically_normal().string();
+}
 
 int Config::getInt(const std::string& key) const {
     return std::stoi(raw(key));

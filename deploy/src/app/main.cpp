@@ -1,10 +1,10 @@
-// main.cpp — 双线程推理主程序（Zero 3W）
+// main.cpp — 推理主程序（Zero 3W）
 //
 // 线程 A（采集）: 读 IMU（含加速度）+ 读触地 GPIO，刷新共享 latest_state
 // 线程 B（主线程/决策）: 按 control_hz 快照 -> 组装 38 维 -> 前向 -> 12 动作 -> 下行帧(仅脉宽)
 // 线程 C（遥控，可选）: 读 ELRS 接收机 CRSF 流 -> 通道快照（方向由主线程按最新 yaw 换算）
 //
-// 运行:  ./cpp_deploy [config.yaml]   （默认当前目录 config.yaml）
+// 运行:  robot12_deploy [config/config.yaml]
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -32,7 +32,7 @@ static std::atomic<bool> g_running{true};
 struct SharedState {
     std::mutex mtx;
     RobotState st;
-    bool imu_ok = false;
+    uint64_t imu_ms[3] = {};   // 0x51/52/53 最近通过校验的时刻
 };
 
 // ---------- 遥控（ELRS / CRSF）共享 ----------
@@ -67,14 +67,23 @@ static void acquireLoop(Serial* imu, Wt901* wt, ContactGpio* gpio, MountCalib* m
                         SharedState* sh, double imu_hz, const double imu_pos[3],
                         std::atomic<bool>* run) {
     auto period = std::chrono::microseconds((long long)(1e6 / imu_hz));
+    MotionWindow motion;
     while (run->load()) {
         auto next = std::chrono::steady_clock::now() + period;
 
         uint8_t b[512];
         int n = imu->read(b, sizeof(b));
         if (n > 0) {
-            for (int i = 0; i < n; ++i) wt->feed(b[i]);
+            bool updated[3] = {};
+            for (int i = 0; i < n; ++i) {
+                const uint8_t type = wt->feed(b[i]);
+                if (type >= 0x51 && type <= 0x53) updated[type - 0x51] = true;
+            }
+            const auto read_ms = nowMs();
             std::lock_guard<std::mutex> g(sh->mtx);
+            for (int i = 0; i < 3; ++i) {
+                if (updated[i]) sh->imu_ms[i] = read_ms;
+            }
             // 安装补偿：姿态用「已减零偏基准的相对角」（对齐训练端 body_ori = SPAWN_QUAT_INV * world_quat）
             // 角速度/比力用去零偏后的传感器系量，再经 R_mount^T 转机体系
             mount->applyOrientation(wt->rollRad(), wt->pitchRad(), wt->yawRad(),
@@ -116,7 +125,7 @@ static void acquireLoop(Serial* imu, Wt901* wt, ContactGpio* gpio, MountCalib* m
             sh->st.ax_g  = f_r[0] - (axr[0] + wxwxr[0]) / G;
             sh->st.ay_g  = f_r[1] - (axr[1] + wxwxr[1]) / G;
             sh->st.az_g  = f_r[2] - (axr[2] + wxwxr[2]) / G;
-            sh->imu_ok   = wt->ready();
+            if (updated[2]) motion.update(read_ms, sh->st);
         }
 
         // 触地直接读 GPIO（不再走 Arduino 上行）
@@ -134,8 +143,20 @@ int main(int argc, char** argv) {
     std::string cfg_path = (argc > 1) ? argv[1] : "config/config.yaml";
 
     Config cfg;
+    Mlp net;
     try {
         cfg.load(cfg_path);
+        // 状态和舵机数组长度固定。先校验模型，再打开任何串口。
+        const int obs = cfg.getInt("obs_dim"), hid = cfg.getInt("hidden_size");
+        const int act = cfg.getInt("action_dim");
+        if (obs != 38 || act != 12 || hid != 256)
+            throw std::runtime_error("当前部署只支持 obs_dim=38、hidden_size=256、action_dim=12");
+        if (cfg.getInt("zero_bias_samples") <= 0)
+            throw std::runtime_error("zero_bias_samples 必须为正整数");
+        const std::string path = cfg.getPath("weights_path");
+        net.init(obs, hid, act);
+        if (!net.load(path)) throw std::runtime_error("权重加载失败，请核对文件和维度: " + path);
+        std::printf("[init] 权重加载成功 %s（%d->%d->%d->%d）\n", path.c_str(), obs, hid, hid, act * 2);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[err] %s\n", e.what());
         return 1;
@@ -153,16 +174,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[err] %s\n", e.what());
         return 1;
     }
-
-    // 网络
-    int obs_dim = cfg.getInt("obs_dim"), hid = cfg.getInt("hidden_size"), act = cfg.getInt("action_dim");
-    Mlp net;
-    net.init(obs_dim, hid, act);
-    if (!net.load(cfg.getString("weights_path"))) {
-        std::fprintf(stderr, "[err] 权重加载失败: %s\n", cfg.getString("weights_path").c_str());
-        return 1;
-    }
-    std::printf("[init] 权重加载成功（%d->%d->%d->%d）\n", obs_dim, hid, hid, act * 2);
 
     // 状态组装
     StateBuilder sb;
@@ -204,12 +215,13 @@ int main(int argc, char** argv) {
         while (!wt.calibDone() && g_running.load()) {
             int n = imu.read(b, sizeof(b));
             for (int i = 0; i < n; ++i) wt.feed(b[i]);
-            if (wt.ready()) wt.feedCalibSample();
-            if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(10)) {
-                std::fprintf(stderr, "[warn] 校准超时（10s），用已采样本继续\n");
-                break;
+            if (n <= 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (!wt.calibDone() && std::chrono::steady_clock::now() - t0 > std::chrono::seconds(10)) {
+                std::fprintf(stderr, "[err] 10 秒内未收到足够的有效 IMU 帧，取消启动\n");
+                return 1;
             }
         }
+        if (!wt.calibDone()) return 1;
         wt.applyCalib();
         std::printf("[calib] 零偏校准完成（陀螺仪偏置 %.4f %.4f %.4f rad/s）\n",
                     wt.wxRawRadS() - wt.wxRadS(), wt.wyRawRadS() - wt.wyRadS(),
@@ -291,6 +303,12 @@ int main(int argc, char** argv) {
 
     double ctrl_hz = cfg.getDouble("control_hz");
     double imu_hz = cfg.getDouble("imu_read_hz");
+    const int imu_timeout = cfg.has("imu_timeout_ms") ? cfg.getInt("imu_timeout_ms") : 500;
+    if (imu_timeout <= 0 || !std::isfinite(ctrl_hz) || ctrl_hz <= 0 ||
+        !std::isfinite(imu_hz) || imu_hz <= 0) {
+        std::fprintf(stderr, "[err] 控制频率、IMU 读取频率和超时必须为正\n");
+        return 1;
+    }
 
     // ---- 启动采集线程 A ----
     std::thread t(acquireLoop, &imu, &wt, &gpio, &mount, &sh, imu_hz, imu_pos.data(), &g_running);
@@ -316,9 +334,13 @@ int main(int argc, char** argv) {
 
         // 快照最新状态
         RobotState snap;
+        bool imu_fresh = true;
         {
             std::lock_guard<std::mutex> g(sh.mtx);
             snap = sh.st;
+            const auto now = nowMs();
+            for (auto ts : sh.imu_ms)
+                if (!ts || now - ts > static_cast<uint64_t>(imu_timeout)) imu_fresh = false;
         }
 
         // ---- 遥控方向：杆 -> 机体系单位向量 -> 世界系指令（用本拍 yaw 预旋转）----
@@ -344,6 +366,12 @@ int main(int argc, char** argv) {
             }
         }
 
+        // 未收到完整新数据或已断流时，不用默认值或旧值推理。软停仍优先执行。
+        if (!imu_fresh && !freeze) {
+            std::fprintf(stderr, "[warn] IMU 数据未就绪或已超时，跳过策略下发\n");
+            std::this_thread::sleep_until(next);
+            continue;
+        }
         if (!freeze) {
             // 组装 38 维 -> 前向 -> 12 动作
             sb.build(snap, obs);

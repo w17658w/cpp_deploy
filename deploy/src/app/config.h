@@ -20,6 +20,8 @@ public:
 
     // 类型化取值（缺省时抛异常，便于尽早暴露配置错误）
     std::string getString(const std::string& key) const;
+    // 相对文件路径以配置文件所在目录为基准。
+    std::string getPath(const std::string& key) const;
     int         getInt(const std::string& key) const;
     double      getDouble(const std::string& key) const;
     bool        getBool(const std::string& key) const;
@@ -29,6 +31,7 @@ public:
     std::vector<double> getDoubleList(const std::string& key) const;
 
 private:
+    std::string directory_;
     std::map<std::string, std::string> kv_;
 
     const std::string& raw(const std::string& key) const;
