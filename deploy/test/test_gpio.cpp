@@ -2,7 +2,7 @@
 //
 // 用法:
 //   ./test_gpio [chip] [line0,line1,...] [active_high]
-//   默认: /dev/gpiochip0  41,139,96,357,356,140,141,36,97,99,38,98  true
+//   默认: /dev/gpiochip0  37,139,96,357,356,140,141,36,97,99,38,98  true
 //
 // 现象: 每 50ms 打印一次电平，变化时高亮显示。
 //       模拟信号接 GPIO 也能测：按压时电压跨过阈值（~1.65V）会翻转。
@@ -37,7 +37,7 @@ static std::vector<int> parseIntList(const std::string& s) {
 int main(int argc, char** argv) {
     std::string chip = (argc > 1) ? argv[1] : "/dev/gpiochip0";
     std::string lines_str = (argc > 2) ? argv[2]
-        : "41,139,96,357,356,140,141,36,97,99,38,98";
+        : "37,139,96,357,356,140,141,36,97,99,38,98";
     bool active_high = (argc > 3) ? (std::string(argv[3]) != "false") : true;
     std::vector<int> lines = parseIntList(lines_str);
 

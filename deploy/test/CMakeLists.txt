@@ -4,7 +4,7 @@
 #   cmake -B build_test -DCMAKE_BUILD_TYPE=Release
 #   cmake --build build_test -j
 #
-# 产物在 build_test/test_*/
+# 产物在 build_test/test/。CTest 仅运行不访问硬件的测试。
 #   test_imu        — WT901 IMU 串口测试
 #   test_actuator  — Arduino Mega2560 + 12 路舵机测试
 #   test_gpio       — 12 路触地 GPIO 测试
@@ -65,11 +65,31 @@ target_include_directories(test_crsf PRIVATE
 )
 
 
+# ---------- 无硬件测试 ----------
+add_executable(test_wt901 test_wt901.cpp ${TEST_SRC_DIR}/perception/wt901.cpp)
+target_include_directories(test_wt901 PRIVATE ${TEST_SRC_DIR}/perception)
+add_executable(test_policy
+    test_policy.cpp
+    ${TEST_SRC_DIR}/control/mlp.cpp
+    ${TEST_SRC_DIR}/control/state.cpp
+    ${TEST_SRC_DIR}/app/config.cpp
+    ${TEST_SRC_DIR}/io/rc_input.cpp
+)
+target_include_directories(test_policy PRIVATE
+    ${TEST_SRC_DIR}/control ${TEST_SRC_DIR}/app ${TEST_SRC_DIR}/io)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
+    target_link_libraries(test_policy PRIVATE stdc++fs)
+endif()
+add_test(NAME crsf_offline COMMAND test_crsf --selftest)
+add_test(NAME wt901_offline COMMAND test_wt901)
+add_test(NAME policy_goal38 COMMAND test_policy "${CMAKE_CURRENT_SOURCE_DIR}/../../config/config.yaml")
+
 # Linux: libgpiod + pthread
 if(UNIX)
     find_package(Threads REQUIRED)
     target_link_libraries(test_imu PRIVATE Threads::Threads)
     target_link_libraries(test_actuator PRIVATE Threads::Threads)
+    target_link_libraries(test_crsf PRIVATE Threads::Threads)
 
     find_library(GPIOD_LIBRARY gpiod)
     if(GPIOD_LIBRARY)

@@ -1,27 +1,44 @@
 # deploy/test/ — 硬件通信测试程序
 
-四个独立测试程序，分别验证香橙派与 IMU、Arduino/舵机、触地 GPIO、ELRS 接收机（CRSF）的通信。
-**先单独测通每个硬件，再跑主程序。**
+先跑离线测试，再按需单独验证 IMU、Arduino/舵机、触地 GPIO 和 ELRS 接收机。
 
 ## 编译
 
-在香橙派上（项目根目录）：
+从仓库根目录执行以下命令。需要支持 C++17 的编译器和 CMake。
 
 ```bash
-cd deploy
-cmake -B build_test -DCMAKE_BUILD_TYPE=Release
-cmake --build build_test -j
+cmake -S deploy -B build -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release -j
+ctest --test-dir build -C Release --output-on-failure
 ```
 
-产物在 `build_test/test_*/`。
+CTest 只运行离线测试。它会检查 CRSF 合成帧、WT901 校准和 yaw 跨界，以及仓库内 38 维模型的方向输入和动作范围。使用较旧的 CTest 时可进入 `build/` 执行 `ctest -C Release --output-on-failure`。
 
-## 测试顺序
+使用单配置生成器时，测试程序在 `build/test/`。Visual Studio 等多配置生成器会多一层 `Release/` 子目录。
+
+姿态增量使用最近 125 ms 的 IMU 角度变化。采集线程使用串口读到有效角度帧的时间，在跨越 ±π 时沿最短角距离插值。若一批包含多帧角度，取最后一帧。启动时和采样间隔超过 125 ms 后，窗口未满时增量为零。
+
+任一 IMU 分量超过 `imu_timeout_ms` 未刷新，主循环会跳过新的策略动作，在数据恢复后继续。此时 Arduino 仍可能保持上个目标，硬件急停需独立验证。
+
+## 对比训练与部署的动作输出
+
+有对应的 PyTorch 权重时，在装有 PyTorch 和 NumPy 的环境里从仓库根目录执行。将 `actor.pth` 换成自己的策略文件。
+
+```bash
+python deploy/tools/export_weights.py actor.pth -o build/actor.bin
+python deploy/tools/verify_numerics.py actor.pth build/actor.bin --cpp build/test/test_policy
+```
+
+脚本同时比较 PyTorch、NumPy 和编译后的 C++ 在 16 组观测上的输出。最大绝对误差须小于 `1e-5` 米。旧版 34/36 维权重仅支持去掉 `--cpp` 的 NumPy 校验。
+
+## 硬件测试
+
+下列命令均从仓库根目录执行。除 `--selftest` 外需要对应的设备和访问权限。
 
 ### 1. test_imu — WT901 IMU
 
 ```bash
-cd build_test/test_imu
-sudo ./test_imu /dev/ttyUSB0 115200
+./build/test/test_imu /dev/ttyUSB0 115200
 ```
 
 **预期现象：**
@@ -40,8 +57,7 @@ sudo ./test_imu /dev/ttyUSB0 115200
 **⚠️ 先把机器人架空！舵机会动！**
 
 ```bash
-cd build_test/test_actuator
-sudo ./test_actuator /dev/ttyACM0 115200
+./build/test/test_actuator /dev/ttyACM0 115200
 ```
 
 **流程：**
@@ -63,8 +79,7 @@ sudo ./test_actuator /dev/ttyACM0 115200
 ### 3. test_gpio — 12 路触地 GPIO
 
 ```bash
-cd build_test/test_gpio
-sudo ./test_gpio /dev/gpiochip0 41,139,96,357,356,140,141,36,97,99,38,98
+./build/test/test_gpio /dev/gpiochip0 37,139,96,357,356,140,141,36,97,99,38,98
 ```
 
 **预期现象：**
@@ -81,14 +96,13 @@ sudo ./test_gpio /dev/gpiochip0 41,139,96,357,356,140,141,36,97,99,38,98
 
 先不上硬件跑自检（验解码 / CRC / 重同步 / 预旋转互逆）：
 ```bash
-cd build_test/test_crsf
-./test_crsf --selftest
+./build/test/test_crsf --selftest
 ```
 预期 6 项全 PASS。
 
 实机（Zero 3W 用板载 UART7 = `/dev/ttyS7`，接线见下）：
 ```bash
-sudo ./test_crsf /dev/ttyS7 420000
+./build/test/test_crsf /dev/ttyS7 420000
 ```
 上位机/Windows 调试时换成 USB 转 TTL 的 `COMx` 或 `ttyUSB0`。
 **预期现象：**
@@ -112,8 +126,7 @@ sudo ./test_crsf /dev/ttyS7 420000
 
 ## 四个都测通后
 
-跑主程序：
+主程序会驱动执行器。先确认设备、遥控状态和保护措施，再从仓库根目录启动。
 ```bash
-cd build
-./robot12_deploy ../config/config.yaml
+./build/robot12_deploy config/config.yaml
 ```
