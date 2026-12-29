@@ -3,7 +3,7 @@
 # 部署相关参数（IMU 安装标定、串口、GPIO、脉宽等）在 config/config.yaml。
 
 robot:
-  urdf_file: urdf/sphere_robot_aligned.urdf   # 新版 URDF（正二十面体腿方向，SolidWorks CAD 导出）
+  urdf_file: ../assets/robot12/urdf/sphere_robot_aligned.urdf  # 相对本配置文件
   base_mass_kg: 2.178                          # 机身质量（CAD 实测，旧模型是 1.27）
   spawn_z: 0.21                                 # 出生高度（三脚共面姿态下，三只脚刚好贴地）
   friction: 1.0                                # 滑动摩擦系数（对齐 PyBullet lateralFriction=1.0）

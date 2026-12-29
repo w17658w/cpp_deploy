@@ -1,5 +1,6 @@
 import math
-import os
+from pathlib import Path
+
 import numpy as np
 from gym import spaces
 
@@ -12,9 +13,17 @@ _gs_inited = False
 
 def _load_robot_params():
     """加载 sim-to-real 机器人物理参数（robot_params.yaml，与部署端 config.yaml 共用同一物理量）。"""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'robot_params.yaml')
-    with open(path, 'r', encoding='utf-8') as f:
-        return yaml.safe_load(f)
+    path = Path(__file__).resolve().with_name('robot_params.yaml')
+    with path.open(encoding='utf-8') as f:
+        params = yaml.safe_load(f)
+
+    urdf = Path(params['robot']['urdf_file']).expanduser()
+    # 优先按配置文件目录解析，兼容旧配置中相对工作目录的路径。
+    for candidate in (path.parent / urdf, urdf):
+        if candidate.is_file():
+            params['robot']['urdf_file'] = str(candidate.resolve())
+            return params
+    raise FileNotFoundError(f"{path} 中的 robot.urdf_file 不存在，检查路径 {urdf}")
 
 
 ROBOT_PARAMS = _load_robot_params()
@@ -198,11 +207,13 @@ class VecRobotEnvGoal:
         self.reset()
 
     # ------------------------------------------------------------------
-    def _reset_envs(self, envs_idx):
-        """重置指定环境（或全部）到初始构型、清零计数器、随机采样新目标方向。"""
+    def _reset_envs(self, envs_idx, cmd_angles_rad=None):
+        """重置指定环境，默认采样新目标方向，探测时可为各环境指定方向角。"""
         idx = np.asarray(envs_idx)
         if idx.ndim == 0:
             idx = idx[None]
+        if cmd_angles_rad is not None and np.shape(cmd_angles_rad) != (idx.size,):
+            raise ValueError(f"需要 {idx.size} 个目标方向角，实际形状为 {np.shape(cmd_angles_rad)}")
         if idx.size == self.n_envs:
             self.scene.reset()
         else:
@@ -229,7 +240,9 @@ class VecRobotEnvGoal:
         # grid 模式：env i 固定负责第 i 个扇区（间隔 360°/n_envs），只在本扇区内抖动 ±jitter，
         #            全局相位 sector_phase_deg 每轮慢漂，使所有扇区长期都被覆盖到。
         # uniform 模式：原行为，每局 uniform(0, 2π) 全随机。
-        if self.sample_mode == "grid":
+        if cmd_angles_rad is not None:
+            theta = cmd_angles_rad
+        elif self.sample_mode == "grid":
             spacing = 2.0 * np.pi / self.n_envs
             jit = np.deg2rad(np.random.uniform(-self.sector_jitter_deg,
                                                self.sector_jitter_deg, size=idx.size))
@@ -247,12 +260,11 @@ class VecRobotEnvGoal:
         if self._motion_change is not None:
             self._motion_change[idx] = 0.0
 
-    def reset(self, envs_idx=None):
+    def reset(self, envs_idx=None, *, cmd_angles_rad=None):
         """全部或部分重置。返回 (N,38) 状态。"""
         if envs_idx is None:
-            self._reset_envs(np.arange(self.n_envs))
-        else:
-            self._reset_envs(envs_idx)
+            envs_idx = np.arange(self.n_envs)
+        self._reset_envs(envs_idx, cmd_angles_rad)
         return self._get_state(), self.hand_control
 
     def reset_dones(self, dones):

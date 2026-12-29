@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""
+r"""
 ..\..\.venv\Scripts\python.exe SAC_vec_train.py train 6000 8 view
 
 """
@@ -51,8 +51,8 @@ CHECKPOINT_PATH = os.path.join('record data - net', 'checkpoint_vec.pth')
 # 课程学习：先 "flat"（平地无障碍）练走路，练好后再改成 "obstacle" 续训翻墙
 TERRAIN = "flat"   # "flat"=平地 | "obstacle"=平地+两个10cm墙 | "wave"=波浪地形（原版）
 env = VecRobotEnvGoal(n_envs=N_ENVS, render=(MODE == 'play' or VIEW), terrain=TERRAIN)
-# 训练用 weighted 采样（12 个 30° bin 按权重采样，差 bin 过采样逼探索）；
-# play/评估用 uniform，保持历史 eval 口径可比。
+# 保留原有采样顺序：启动训练或续训的第一次 reset 用 weighted，后续训练用 grid。
+# play 和 run_eval 使用 uniform。
 env.sample_mode = "weighted" if MODE in ("train", "resume") else "uniform"
 SECTOR_DRIFT_DEG = 3.0     # 每训练轮扇区网格整体漂移角度（120 轮转满一圈）
 agent = soft_actor_critic_agent(env_state_dim := 38, env.action_space,
@@ -65,7 +65,7 @@ print(f"并行环境: {N_ENVS} | 状态维 {env_state_dim} | 动作维 {env.acti
 
 
 def select_actions_batch(states, eval=False):
-    """批量采样动作：states (N,36) -> actions (N,12)。eval=True 用均值（确定性）。"""
+    """批量采样动作：states (N,38) -> actions (N,12)。eval=True 用均值（确定性）。"""
     s = torch.FloatTensor(np.asarray(states, dtype=np.float32)).to(device)
     with torch.no_grad():
         if eval:
@@ -92,7 +92,7 @@ def save_checkpoint(extra="", episode=None, total_steps=None):
         'total_numsteps': total_steps,
         'episode': episode,
         'best_mean_y': best_mean_y,
-        'bin_weights': env.bin_weights,
+        'bin_weights': env.bin_weights.tolist(),
     }, CHECKPOINT_PATH + extra)
     print(f"  [save] checkpoint -> {CHECKPOINT_PATH}{extra} (ep {episode}, {total_steps} steps)")
 
@@ -122,7 +122,7 @@ def load_checkpoint(path):
 
 
 def run_eval(n_eps):
-    """确定性评估：跑 n_eps 轮 eval（均值动作、无噪声），返回 (均奖, 6项奖励分解均值, 峰值Y均值)。
+    """确定性评估：跑 n_eps 轮 eval（均值动作、无噪声），返回均奖、5 项奖励分解和两项方向进度。
 
     评估期间强制 uniform 采样：每局方向全随机，与历史 eval 口径一致；
     否则会把"12 档固定扇区"的结果当成随机方向成绩，数字虚高。
@@ -134,7 +134,7 @@ def run_eval(n_eps):
     _prev_mode = env.sample_mode
     env.sample_mode = "uniform"
     total = 0.0
-    comp_rounds = []   # 每轮 6 分量
+    comp_rounds = []   # 每轮 5 分量
     maxy_rounds = []   # 每轮峰值 Y（8 环境取最大，历史口径）
     meany_rounds = []  # 每轮峰值 Y 的 8 环境平均（新增口径，看真实方向覆盖）
     for _ in range(n_eps):
@@ -166,29 +166,26 @@ def run_eval(n_eps):
 
 
 def probe_bin_weights(steps=100):
-    """轻量化 12 bin 探测：每 bin 跑 steps 步，返回各 bin 峰值 Y（m）。
-    用确定性均值动作，复用当前 env 的 8 并行环境。"""
-    _prev_mode = env.sample_mode
-    env.sample_mode = "uniform"
+    """各方向在首次终止或 steps 步前的峰值进度（m），复用训练环境。"""
     bin_y = np.zeros(12, dtype=np.float32)
     for chunk_start in range(0, 12, env.n_envs):
-        chunk = list(range(chunk_start, min(chunk_start + env.n_envs, 12)))
-        n = len(chunk)
-        t_state, _ = env.reset()
-        # 手动把每个 env 的 cmd_dir 设为对应 bin 中心方向
-        for i, b in enumerate(chunk):
-            th = np.deg2rad(b * 30.0)
-            env.cmd_dir[i] = [np.cos(th), np.sin(th)]
-        peak = np.zeros(env.n_envs, dtype=np.float32)
+        n = min(env.n_envs, 12 - chunk_start)
+        # 重置时直接指定方向，确保首个动作读取的观测与本轮奖励方向一致。
+        bins = (chunk_start + np.arange(env.n_envs)) % 12
+        t_state, _ = env.reset(cmd_angles_rad=np.deg2rad(bins * 30.0))
+        peak = bin_y[chunk_start:chunk_start + n]
+        active = np.ones(n, dtype=bool)
         for step in range(steps):
             if step % ACTION_REPEAT == 0:
                 t_action = select_actions_batch(t_state, eval=True)
-            t_next, _r, _d, info = env.step(t_action)
-            peak = np.maximum(peak, info["max_y"])
-            t_state = env.reset_dones(_d)
-        for i, b in enumerate(chunk):
-            bin_y[b] = peak[i]
-    env.sample_mode = _prev_mode
+            t_state, _, dones, info = env.step(t_action)
+            np.maximum(peak, info["max_y"][:n], out=peak, where=active)
+            active &= ~dones[:n]
+            if not active.any():
+                break
+            # 其余环境继续探测，已终止环境的新回合不再计入原方向的成绩。
+            if dones.any():
+                t_state = env.reset_dones(dones)
     return bin_y
 
 
@@ -446,8 +443,8 @@ if MODE == 'play':
     sys.exit()
 
 states, _ = env.reset()
+env.sample_mode = "grid"
 for i_episode in range(start_episode, num_episodes + 1):
-    env.sample_mode = "grid"      # 每轮开训前钉住训练采样模式（防止 eval 中途异常残留 uniform）
     episode_reward = np.zeros(N_ENVS, dtype=np.float32)
     ep_comp = np.zeros((N_ENVS, 5), dtype=np.float32)   # 五项奖励分解累计（alive/progress/velocity/milestone/lateral）
     ep_extra = np.zeros((N_ENVS, 5), dtype=np.float32)  # 五项外置诊断累计（不进总奖励）
@@ -492,9 +489,8 @@ for i_episode in range(start_episode, num_episodes + 1):
         if np.all(dones):
             break
 
-    # 每轮结束：先漂移扇区相位，再全部重置进入下一轮
+    # 下一轮的 reset 放在评估和方向探测之后。
     env.advance_phase(SECTOR_DRIFT_DEG)   # 扇区网格整体慢漂，长期覆盖全圆
-    states, _ = env.reset()
 
     # 统计
     round_time = time.time() - round_t0
@@ -546,15 +542,16 @@ for i_episode in range(start_episode, num_episodes + 1):
                     print(f"  [best] eval_mean_y 滑动均值新高 {best_mean_y:.3f}m @ ep{i_episode}")
                 except Exception as e:
                     print("  [warn] best 保存失败:", repr(e))
-        states, _ = env.reset()   # eval 结束后恢复训练初始状态
-
-        # 轻量化 12 bin 探测，更新差 bin 采样权重
+        # 探测结果随 checkpoint 保存，供续训首次 weighted 采样使用。
         bin_y = probe_bin_weights(steps=200)
         new_w = np.where(bin_y < 1.5, 3.0, 1.0).astype(np.float32)
         env.bin_weights = new_w
         lit = int(np.sum(bin_y > 2.0))
         print(f"  [bin] 12 bin 探测: 点亮 {lit}/12 | "
               + " ".join(f"{i*30:3d}°:{bin_y[i]:.1f}" for i in range(12)))
+
+    # 评估和探测都推进同一个 env。最后重置，确保下一轮 states 对应实际环境。
+    states, _ = env.reset()
 
     if i_episode % 20 == 0:   # 每 20 轮存一次 checkpoint（方便断点续训，不丢进度）
         save_checkpoint(episode=i_episode, total_steps=total_numsteps)

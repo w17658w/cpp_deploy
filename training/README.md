@@ -15,30 +15,33 @@ Genesis 物理引擎 + 手写 SAC（`sac_agent.py`）训练 12 腿棱柱腿机�
 
 ## 环境搭建（可复现）
 
-本训练环境较特殊：**Genesis 从源码 editable 装 + 一套 pip 依赖 + torch 按 CUDA 装**，且有一个 numpy 版本坑，务必按顺序。
+从仓库根目录进入 `training/`，在同一个虚拟环境中安装 PyTorch、Genesis 和训练依赖。
 
 ### 1. 前置
 - Python 3.10
 - NVIDIA GPU + CUDA（torch 需 cu130 版）
 
-### 2. 装 Genesis（从源码 editable）
+### 2. 创建虚拟环境
 ```bash
-# 拿到 genesis-world 1.4.5 源码后
-cd genesis-world-1.4.5
-pip install -e .
-```
-
-### 3. 建 venv + 装 pip 依赖
-```bash
+cd training
 python -m venv .venv
-# Linux/Mac: source .venv/bin/activate
-# Windows:   .venv\Scripts\activate
-pip install -r requirements.txt
+source .venv/bin/activate
 ```
 
-### 4. 装 torch（CUDA 版）
+Windows PowerShell 使用 `.\.venv\Scripts\Activate.ps1` 激活环境。
+
+### 3. 安装 CUDA 版 PyTorch
 ```bash
-pip install torch --index-url https://download.pytorch.org/whl/cu130
+python -m pip install torch --index-url https://download.pytorch.org/whl/cu130
+```
+
+### 4. 安装 Genesis 和训练依赖
+
+将下面的示例路径替换为本地 Genesis 1.4.5 源码目录，当前目录保持在 `training/`。
+
+```bash
+python -m pip install -e "/path/to/genesis-world-1.4.5"
+python -m pip install -r requirements.txt
 ```
 
 ### 5. ⚠️ 关键坑：numpy 必须 pip/OpenBLAS 版，不能是 conda 的 MKL 版
@@ -48,7 +51,7 @@ pip install torch --index-url https://download.pytorch.org/whl/cu130
 
 解决：在 venv 里用 pip 覆盖装 numpy/scipy（不碰 conda 环境）：
 ```bash
-pip install --ignore-installed numpy==2.2.6 scipy==1.15.3
+python -m pip install --ignore-installed numpy==2.2.6 scipy==1.15.3
 ```
 
 ### 6. 运行
@@ -75,17 +78,19 @@ python SAC_vec_train.py play 5 1
 | `[33:36]` | 本步三欧拉角增量（wrapped） |
 | `[36:38]` | **目标方向** `[cos(θ_cmd−yaw), sin(θ_cmd−yaw)]` |
 
-`[36:38]` 的取法：每局 reset 时 `cmd_dir` 从 `uniform(0, 2π)` 采样
-（`sample_mode="uniform"`），五项奖励 alive / progress / velocity / milestone /
-lateral 全部投影到 `cmd_dir` 坐标系。所以策略是**等方向**训练的——任意方向都能走，
-没有固定 +y 的偏置；方向对子只带方向、不带速度幅度。
+训练或续训的第一次重置使用 `weighted` 采样，随后每次训练重置使用 `grid` 采样，扇区每轮漂移 3°。
+回放与 `run_eval` 在 `[0, 2π)` 上均匀采样。每 20 轮另测 12 个间隔 30° 的固定方向，
+每个方向统计到首次终止或 200 步，更新的方向权重随检查点保存，供续训首次重置使用。
+五项奖励 alive / progress / velocity / milestone / lateral 均以该方向为参考。
+最后两维表示相对机身的方向，不包含速度幅度。
 
 部署端对应实现：`deploy/src/control/state.cpp` 组装 `[36:38]`，
 `deploy/src/io/rc_input.*` 把遥控杆转成方向，契约见 `contract/policy_contract.json`。
 训练产物 `models/actor_goal38.bin`（38 维布局，81968 floats）已入库。
 
-注意：`robot_params.yaml` 里 `urdf_file: urdf/sphere_robot_aligned.urdf` 是**相对路径，
-按当前工作目录解析**；仓库里的 URDF 与网格在 `assets/robot12/` 下。
+`robot_params.yaml` 的 `robot.urdf_file` 默认指向 `../assets/robot12/urdf/sphere_robot_aligned.urdf`。
+相对路径优先从配置文件目录查找，找不到时再尝试当前工作目录。外部模型也可以填写绝对路径。
+网格路径相对 URDF 文件解析，请保留 `assets/robot12/meshes/` 的目录结构和文件名大小写。
 
 ## 训练产物
 
