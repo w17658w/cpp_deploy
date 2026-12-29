@@ -10,8 +10,8 @@
       {"idx": "15:18",  "name": "ang_vel",       "desc": "角速度（机体系，rad/s）", "frame": "body"},
       {"idx": "18:30",  "name": "contact",       "desc": "12 腿触地（0/1）", "frame": "-"},
       {"idx": "30:33",  "name": "specific_force","desc": "比力（机体系，g 单位）", "frame": "body"},
-      {"idx": "33:36",  "name": "motion_change", "desc": "三欧拉角原始弧度变化（本步，带正负，rad）", "frame": "-"},
-      {"idx": "36:38",  "name": "cmd_dir_rel",   "desc": "目标方向【相对机体系】 = [cos(θ_cmd−yaw), sin(θ_cmd−yaw)]；θ_cmd 来自外部指令通道（未启用时默认 180°）", "frame": "body"}
+      {"idx": "33:36",  "name": "motion_change", "desc": "最近一个环境步内的三欧拉角增量（带正负，rad），与动作保持周期分开", "window_ms": 125, "frame": "-"},
+      {"idx": "36:38",  "name": "cmd_dir_rel",   "desc": "目标方向【相对机体系】 = [cos(θ_cmd−yaw), sin(θ_cmd−yaw)]；θ_cmd 来自外部指令通道（未启用时默认 90°）", "frame": "body"}
     ]
   },
 
@@ -32,7 +32,7 @@
   "weights": {
     "actor_bin_layout": ["W1(256,38)", "b1(256)", "W2(256,256)", "b2(256)", "W3(24,256)", "b3(24)", "scale(12)", "bias(12)"],
     "bytes": 327872,
-    "current_source": "待训练侧『相对机体系 obs』收敛后从 best_ep 导出",
+    "current_source": "models/actor_goal38.bin",
     "export_script": "deploy/tools/export_weights.py"
   },
 
