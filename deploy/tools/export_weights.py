@@ -9,8 +9,8 @@ export_weights.py — 把训练好的 SAC Actor 权重(.pth)导出为 C++ 可读
     1. 直接是 policy.state_dict()  —— 如 weights_actor_*.pth / weights_best_actor_*.pth
     2. checkpoint  —— 含 'policy' key 的 dict（脚本自动取 ckpt['policy']）
 
-导出布局（全部 float32，小端，与 C++ 端按同一顺序读取）:
-    [W1]   256*36  = 9216    net.0.weight   (行主序 [out][in])
+导出布局（以 38 维策略为例，全部 float32，小端，与 C++ 端按同一顺序读取）:
+    [W1]   256*38  = 9728    net.0.weight   (行主序 [out][in])
     [b1]   256               net.0.bias
     [W2]   256*256 = 65536   net.2.weight
     [b2]   256               net.2.bias
@@ -18,7 +18,7 @@ export_weights.py — 把训练好的 SAC Actor 权重(.pth)导出为 C++ 可读
     [b3]   24                net.4.bias
     [scale] 12               action_scale = 0.04   (不在 state_dict 里，这里写死)
     [bias]  12               action_bias  = 0.05
-总计 81456 个 float32 = 325824 字节
+总计 81968 个 float32 = 327872 字节
 
 网络结构（GaussianPolicy, sac_agent.py，hidden_size=256）:
     输入 obs_dim（vec=36, goal=38） -> Linear(obs_dim,256) -> ReLU

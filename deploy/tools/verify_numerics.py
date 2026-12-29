@@ -1,85 +1,140 @@
 #!/usr/bin/env python3
-"""
-verify_numerics.py — 校验「.pth → .bin → C++ 前向」数值链路与 PyTorch 完全一致。
+"""比较 PyTorch 策略和导出权重的动作，最大绝对误差须小于 1e-5。
 
-原理: 用 numpy 严格复刻 C++ mlp.cpp 的前向（同样的权重布局、ReLU、tanh*scale+bias），
-     与 PyTorch 加载原始 .pth 做 forward 对比，两者误差应 < 1e-5。
+    python verify_numerics.py <权重.pth> <导出.bin> [--cpp <test_policy 路径>]
 
-用法:
-    python verify_numerics.py <权重.pth> <导出.bin>
+默认用 NumPy 读取二进制，兼容 34/36/38 维。指定 --cpp 时另测真实 38 维 C++ 前向。
 """
+import argparse
+import io
+import pickle
+import subprocess
 import sys
+from pathlib import Path
+
 import numpy as np
 import torch
-import torch.nn.functional as F
+from torch.nn import functional as F
 
-OBS, HIDDEN, ACT = 34, 256, 12
-OUT = ACT * 2
-SCALE = (0.09 - 0.01) / 2.0   # 0.04
-BIAS = (0.09 + 0.01) / 2.0    # 0.05
+HIDDEN, ACT = 256, 12
+TOL = 1e-5
 
 
-def make_realistic_obs(seed=42):
-    """构造一个贴近真实 34 维状态（量纲与 env_genesis_vec.py 一致）"""
-    rng = np.random.default_rng(seed)
-    obs = np.zeros(OBS, dtype=np.float32)
-    obs[0:12] = rng.uniform(-1, 1, 12)          # 命令腿长归一化
-    obs[12:15] = rng.uniform(-0.5, 0.5, 3)      # 姿态 rad
-    obs[15:18] = rng.uniform(-2, 2, 3)          # 角速度 rad/s
-    obs[18:30] = rng.integers(0, 2, 12)         # 触地 0/1
-    obs[30:33] = rng.uniform(-2, 2, 3)          # 比力 g（静止约 ±1，动态 ±2~3）
-    obs[33] = rng.uniform(0, 1)                 # 卡死量
+def make_observations(dim):
+    """前四行只改变目标方向，其余行覆盖不同姿态、触地状态和偏航角边界。"""
+    rng = np.random.default_rng(42)
+    obs = np.zeros((16, dim), dtype=np.float32)
+    obs[:4, :12] = -0.4  # 上一命令 30 mm
+    obs[:4, 18:21] = 1
+    obs[:4, 32] = 1
+    moving = obs[4:]
+    moving[:, :12] = rng.uniform(-0.8, 0.8, (12, 12))
+    moving[:, 12:15] = rng.uniform(-0.5, 0.5, (12, 3))
+    moving[:2, 14] = [np.pi - 0.01, -np.pi + 0.01]
+    moving[:, 15:18] = rng.uniform(-2, 2, (12, 3))
+    moving[:, 18:30] = rng.integers(0, 2, (12, 12))
+    moving[:, 30:33] = rng.uniform(-2, 2, (12, 3))
+    if dim == 34:
+        moving[:, 33] = rng.uniform(0, 1, 12)
+    else:
+        moving[:, 33:36] = rng.uniform(-0.3, 0.3, (12, 3))
+    if dim == 38:
+        theta = np.arange(len(obs)) * (np.pi / 2) - obs[:, 14]
+        obs[:, 36:38] = np.column_stack((np.cos(theta), np.sin(theta)))
     return obs
 
 
-def torch_forward(pth_path, obs):
-    data = torch.load(pth_path, map_location='cpu')
-    sd = data['policy'] if 'policy' in data else data
-    w1 = sd['net.0.weight']; b1 = sd['net.0.bias']
-    w2 = sd['net.2.weight']; b2 = sd['net.2.bias']
-    w3 = sd['net.4.weight']; b3 = sd['net.4.bias']
+def load_policy(path):
+    try:
+        data = torch.load(path, map_location='cpu', weights_only=True)
+    except pickle.UnpicklingError as exc:
+        raise ValueError('无法以 weights_only=True 读取权重。旧版 checkpoint 含 NumPy 对象，'
+                         '请改用对应的 vec_weights_best_ep*.pth 或纯策略 state_dict。') from exc
+    if not isinstance(data, dict) or not isinstance(data.get('policy', data), dict):
+        raise ValueError('需要 policy.state_dict() 或含 policy 字段的 checkpoint')
+    state = data.get('policy', data)
+    state = {k.removeprefix('policy.'): v for k, v in state.items()}
+    if state['net.0.weight'].ndim != 2:
+        raise ValueError('net.0.weight 应为二维矩阵')
+    dim = state['net.0.weight'].shape[1]
+    if dim not in (34, 36, 38):
+        raise ValueError(f'不支持的状态维度 {dim}')
+    layers = []
+    for i, out_dim, in_dim in [(0, HIDDEN, dim), (2, HIDDEN, HIDDEN), (4, 2 * ACT, HIDDEN)]:
+        w, b = state[f'net.{i}.weight'], state[f'net.{i}.bias']
+        if w.shape != (out_dim, in_dim) or b.shape != (out_dim,):
+            raise ValueError(f'net.{i} 形状异常 {w.shape}, {b.shape}')
+        layers.append((w.float(), b.float()))
+    return dim, layers
 
-    x = torch.from_numpy(obs).float()
-    h1 = F.relu(x @ w1.t() + b1)
-    h2 = F.relu(h1 @ w2.t() + b2)
-    o = h2 @ w3.t() + b3
-    mean = o[:ACT]
-    return (torch.tanh(mean) * SCALE + BIAS).numpy()
+
+@torch.no_grad()
+def torch_forward(layers, obs):
+    x = torch.from_numpy(obs)
+    for w, b in layers[:-1]:
+        x = F.relu(F.linear(x, w, b))
+    mean = F.linear(x, *layers[-1])[:, :ACT]
+    return (torch.tanh(mean) * 0.04 + 0.05).numpy()
 
 
-def cpp_forward(bin_path, obs):
-    d = np.fromfile(bin_path, dtype=np.float32)
-    i = 0
-    w1 = d[i:i + HIDDEN * OBS].reshape(HIDDEN, OBS); i += HIDDEN * OBS
-    b1 = d[i:i + HIDDEN]; i += HIDDEN
-    w2 = d[i:i + HIDDEN * HIDDEN].reshape(HIDDEN, HIDDEN); i += HIDDEN * HIDDEN
-    b2 = d[i:i + HIDDEN]; i += HIDDEN
-    w3 = d[i:i + OUT * HIDDEN].reshape(OUT, HIDDEN); i += OUT * HIDDEN
-    b3 = d[i:i + OUT]; i += OUT
-    scale = d[i:i + ACT]; i += ACT
-    bias = d[i:i + ACT]; i += ACT
-    assert i == len(d), f'文件长度不匹配: 读 {i} 期望 {len(d)}'
+def numpy_forward(path, obs):
+    sizes = [HIDDEN * obs.shape[1], HIDDEN, HIDDEN * HIDDEN, HIDDEN,
+             2 * ACT * HIDDEN, 2 * ACT, ACT, ACT]
+    expected = sum(sizes) * 4
+    actual = path.stat().st_size
+    if actual != expected:
+        raise ValueError(f'{obs.shape[1]} 维策略需要 {expected} 字节，实际 {actual} 字节')
+    data = np.fromfile(path, dtype='<f4')
+    if not np.isfinite(data).all():
+        raise ValueError('导出权重含 NaN 或 Inf')
+    w1, b1, w2, b2, w3, b3, scale, bias = np.split(data, np.cumsum(sizes)[:-1])
+    x = np.maximum(0, obs @ w1.reshape(HIDDEN, -1).T + b1)
+    x = np.maximum(0, x @ w2.reshape(HIDDEN, -1).T + b2)
+    out = x @ w3.reshape(2 * ACT, -1).T + b3
+    return np.tanh(out[:, :ACT]) * scale + bias
 
-    h1 = np.maximum(0.0, w1 @ obs + b1)
-    h2 = np.maximum(0.0, w2 @ h1 + b2)
-    o = w3 @ h2 + b3
-    return np.tanh(o[:ACT]) * scale + bias
+
+def cpp_forward(exe, path, obs):
+    if obs.shape[1] != 38:
+        raise ValueError('test_policy 仅支持 38 维策略')
+    stdin = io.StringIO()
+    np.savetxt(stdin, obs, fmt='%.9g')
+    run = subprocess.run([exe, '--forward', path], input=stdin.getvalue(),
+                         stdout=subprocess.PIPE, text=True, check=True, timeout=30)
+    return np.loadtxt(io.StringIO(run.stdout), dtype=np.float32, ndmin=2)
+
+
+def compare(name, ref, actual):
+    if actual.shape != ref.shape:
+        raise ValueError(f'{name} 输出形状应为 {ref.shape}，实际 {actual.shape}')
+    diff = np.abs(ref - actual)
+    row, leg = np.unravel_index(diff.argmax(), diff.shape)
+    worst = diff[row, leg]
+    msg = f'{name} 最大绝对误差 {worst:.3e}（样本 {row + 1}，腿 {leg + 1}）'
+    if not np.isfinite(worst) or worst >= TOL:
+        raise ValueError(msg)
+    print(f'[PASS] {msg}')
 
 
 def main():
-    pth, binpath = sys.argv[1], sys.argv[2]
-    obs = make_realistic_obs()
-
-    a_t = torch_forward(pth, obs)
-    a_c = cpp_forward(binpath, obs)
-
-    diff = np.max(np.abs(a_t - a_c))
-    print(f'[check] 输入 34 维（真实量纲）')
-    print(f'  PyTorch: {np.array2string(a_t, precision=6)}')
-    print(f'  C++(numpy模拟): {np.array2string(a_c, precision=6)}')
-    print(f'  最大绝对误差: {diff:.3e}')
-    print('[PASS] 数值链路一致' if diff < 1e-5 else '[FAIL] 存在不一致，请检查导出布局或前向实现')
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('pth', type=Path)
+    parser.add_argument('bin', type=Path)
+    parser.add_argument('--cpp', help='test_policy 可执行文件路径')
+    args = parser.parse_args()
+    dim, layers = load_policy(args.pth)
+    obs = make_observations(dim)
+    print(f'[check] 输入 {dim} 维，共 {len(obs)} 个样本')
+    ref = torch_forward(layers, obs)
+    compare('NumPy', ref, numpy_forward(args.bin, obs))
+    if args.cpp:
+        compare('C++', ref, cpp_forward(args.cpp, args.bin, obs))
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except (OSError, ValueError, KeyError, RuntimeError, EOFError,
+            subprocess.SubprocessError) as exc:
+        print(f'[FAIL] {exc}', file=sys.stderr)
+        sys.exit(1)
