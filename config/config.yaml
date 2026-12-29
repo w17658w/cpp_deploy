@@ -35,6 +35,7 @@ action_high: 0.09                 # 动作上限 (m)
 accel_range_g: 16                 # 加速度量程（手册确认 ±16g）
 gyro_range_dps: 4000              # 陀螺仪量程（WT9011G4K=4000；标准 WT901=2000，按实配改）
 angle_range_deg: 180              # 角度量程（X/Z ±180°，Y ±90°，编码刻度统一 180）
+imu_yaw_sign: 1                   # yaw 符号：1=逆时针为正（与训练 atan2 一致）；实测若顺时针为正则填 -1
 zero_bias_samples: 100            # 开机零偏采样帧数（约 2 秒 @50Hz）
 enable_axis_calib: true           # 安装角补偿：true=标定时自动抓当前原始欧拉角做 R_mount（任意倾斜安装都适用，如绕 X 轴 ~18°）
 
@@ -59,10 +60,36 @@ pulse_max_us: 2000                # 2.0ms = 全伸出
 # ---- 初始动作（开机默认每条腿，对应 env last_cmd=[0.03]*12）----
 init_leg_length_m: 0.03
 
-# ---- 方向指令通道（WiFiLink，预留，未启用）----
-# 启用时：把 cmd_link.cpp 写出来并加进 CMakeLists，main.cpp 起接收线程覆盖
-#         RobotState.cmd_cos/cmd_sin（世界系单位向量）。
-# 未启用时：默认走 config 里的方向（当前默认 180°，对应 cmd_cos=-1, cmd_sin=0）。
-# cmd_link_udp_port: 5005
-# cmd_link_timeout_ms: 500
-# cmd_dir_default_deg: 180.0
+# ---- 方向指令源 ----
+# 未启用遥控（或还没收到通道帧）时用的世界系方向；90° = +y = 训练奖励里的"前进"
+# 右手杆有回中弹簧，上电时杆在中间 -> 死区锁存 -> 同样落回 90°，两者一致。
+cmd_dir_default_deg: 90.0
+
+# ---- 遥控方向通道（ELRS 接收机 / CRSF）----
+# 接线（Zero 3W 40pin，UART7）：RX 的 TX -> 18 号引脚(UART7-RX)，RX 的 GND -> GND 脚，
+#   RX 的 5V -> 2 或 4 号引脚(5V)。板子的 TX(UART7，16 号引脚) 不用接。
+#   接收机输出是 3.3V TTL 非反相 CRSF；协议要在遥控器/接收机里设成 CRSF（不是 Inverted）。
+# 只有 uart2/uart6/uart7 三组可用，且默认关闭：sudo orangepi-config -> System -> Hardware
+#   勾选 uart7 -> Save -> Reboot；之后 /dev 下应出现 ttyS7。
+#   三组引脚：UART2 = 11(TX)/13(RX)，UART6 = 24(TX)/23(RX)，UART7 = 16(TX)/18(RX)。
+#   ttyS0 是调试串口、ttyS1 是板载蓝牙，都别用。
+# Windows 调试填 "COMx"。
+rc_enable: true
+rc_port: "/dev/ttyS7"             # 板载 UART7（IMU/Arduino 走 TypeC USB，不占 40pin）
+rc_baud: 420000                   # CRSF 固定 420000 8N1（Linux 走 termios2/BOTHER 非标波特率）
+rc_ch_x: 1                        # 左右轴（1-based）；右手杆横轴（副翼/Aileron）= CH1，有回中弹簧
+rc_ch_y: 2                        # 前后轴；右手杆纵轴（升降/Elevator）= CH2，有回中弹簧
+# 实测（小鹰 Mode2 左手油）：右手杆上=CH2 1811、下=CH2 174、右=CH1 1811、左=CH1 201；
+#   左右手杆的正负号一致，所以 inv 都留 false。若改用左手杆则是 x=CH4 / y=CH3（y 无回中，
+#   静止残余约 1063 即 +8%，靠逐轴死区吸收）。
+rc_inv_x: false                   # 杆左右反了就把这个改 true
+rc_inv_y: false                   # 杆前后反了就把这个改 true
+rc_ch_kill: 5                     # 急停通道（开关）；0 = 不用
+rc_inv_kill: false
+rc_kill_thresh: 0.5               # 通道归一化后超过该值视为急停
+rc_deadzone: 0.15                 # 逐轴死区：|x|、|y| 各自小于该值就清零（回中/静态偏移都不会带偏方向）
+rc_center: 992                    # CRSF 11 bit 中位；两端校准用 test_crsf 打印的原始值
+rc_half_range: 819                # 半程（1811-992）
+rc_timeout_ms: 500                # 超过该时间没收到 0x16 帧 -> 判失效
+rc_fail_safe: "hold"              # hold = 保持上次方向 | stop = 冻结动作（锁 kill_hold_len_m）
+kill_hold_len_m: 0.03             # 冻结时下发的腿长（= 开机初始值）

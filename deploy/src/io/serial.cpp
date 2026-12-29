@@ -28,7 +28,7 @@ void Serial::open(const std::string& port, int baud) {
     dcb.Parity   = NOPARITY;
     dcb.StopBits = ONESTOPBIT;
     dcb.fBinary  = TRUE;
-    if (!SetCommState(h, &dcb)) { CloseHandle(h); throw std::runtime_error("SetCommState 失败: " + port); }
+    if (!SetCommState(h, &dcb)) { CloseHandle(h); throw std::runtime_error("SetCommState 失败: " + port + " (波特率 " + std::to_string(baud) + "，部分 USB 转串口驱动不接受非标速率)"); }
 
     COMMTIMEOUTS to;
     memset(&to, 0, sizeof(to));
@@ -66,24 +66,41 @@ int Serial::write(const uint8_t* buf, int len) {
 #include <unistd.h>
 #include <termios.h>
 
+#include "serial_bother.h"   // 非标波特率（CRSF 420000）走 termios2 + BOTHER
+
 Serial::Serial() : fd_(-1) {}
 Serial::~Serial() { close(); }
 
-static speed_t baud_to_speed(int baud) {
+// 标准波特率常量；返回 false 表示需要走 termios2/BOTHER 的非标路径
+static bool baud_to_speed(int baud, speed_t* out) {
     switch (baud) {
-        case 4800:   return B4800;
-        case 9600:   return B9600;
-        case 19200:  return B19200;
-        case 38400:  return B38400;
-        case 57600:  return B57600;
-        case 115200: return B115200;
-        case 230400: return B230400;
-        default: throw std::runtime_error("不支持的波特率: " + std::to_string(baud));
+        case 4800:   *out = B4800;   return true;
+        case 9600:   *out = B9600;   return true;
+        case 19200:  *out = B19200;  return true;
+        case 38400:  *out = B38400;  return true;
+        case 57600:  *out = B57600;  return true;
+        case 115200: *out = B115200; return true;
+        case 230400: *out = B230400; return true;
+        default:     return false;
     }
 }
 
 void Serial::open(const std::string& port, int baud) {
     close();
+
+    // 非标波特率（如 CRSF 420000）：termios 的 Bxxx 里没有，必须用 TCSETS2 直接写速率
+    speed_t probe = B115200;
+    if (!baud_to_speed(baud, &probe)) {
+        int fd_custom = serialOpenCustomBaud(port, baud);
+        if (fd_custom < 0) {
+            const int e = errno;
+            throw std::runtime_error("打开串口失败(非标波特率 " + std::to_string(baud) + "): " +
+                                     port + " (" + strerror(e) + ")");
+        }
+        fd_ = fd_custom;
+        return;
+    }
+
     int fd = ::open(port.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
     if (fd < 0)
         throw std::runtime_error("打开串口失败: " + port + " (" + strerror(errno) + ")");
@@ -92,7 +109,7 @@ void Serial::open(const std::string& port, int baud) {
     memset(&tio, 0, sizeof(tio));
     if (tcgetattr(fd, &tio) != 0) { ::close(fd); throw std::runtime_error("tcgetattr 失败: " + port); }
 
-    speed_t sp = baud_to_speed(baud);
+    speed_t sp = probe;
     cfsetispeed(&tio, sp);
     cfsetospeed(&tio, sp);
 
@@ -106,8 +123,10 @@ void Serial::open(const std::string& port, int baud) {
 
     tio.c_iflag &= ~(IXON | IXOFF | IXANY);  // 无软件流控
     tio.c_iflag &= ~(INLCR | ICRNL | IGNCR); // 不做换行转换（透传二进制）
+    tio.c_iflag &= ~(ISTRIP | INPCK);        // 不剥第 8 位、不查奇偶
     tio.c_oflag &= ~OPOST;                    // 原始输出
-    tio.c_lflag &= ~(ICANON | ECHO | ECHOE | ISIG);  // 原始模式
+    // 必须清 IEXTEN：否则 0x16(VLNEXT/Ctrl-V) 会被行规程当转义符吃掉，二进制帧会缺字节
+    tio.c_lflag &= ~(ICANON | ECHO | ECHOE | ECHONL | ISIG | IEXTEN);  // 原始模式
 
     tio.c_cc[VMIN]  = 0;   // 非阻塞：read 立即返回
     tio.c_cc[VTIME] = 0;

@@ -10,7 +10,7 @@
 //   [36..37] 目标方向【相对机体系】: cos(θ_cmd − yaw), sin(θ_cmd − yaw)
 //
 // 注意：-R 无位置反馈，状态里没有"真实腿长"，只有"上一命令腿长"。
-// [36..37] 的世界系 (cmd_cos, cmd_sin) 默认 180°；WiFiLink 接入后由外部指令覆盖。
+// [36..37] 的世界系 (cmd_cos, cmd_sin) 默认 90°（机体 +y）；运行时由遥控方向覆盖。
 #pragma once
 
 #include <cstdint>
@@ -21,7 +21,7 @@ struct RobotState {
     double ax_g = 0, ay_g = 0, az_g = 0;   // 比力 g，来自 WT901 加速度计（原始读数）
     uint16_t contact = 0;                  // 12 bit 触地（GPIO 直读）
     double last_cmd_m[12] = {0};           // 上一帧动作 (m)
-    double cmd_cos = -1.0, cmd_sin = 0.0;  // 世界系目标方向单位向量（默认 180°）
+    double cmd_cos = 0.0, cmd_sin = 1.0;  // 世界系目标方向单位向量（默认 90°）
 };
 
 class StateBuilder {

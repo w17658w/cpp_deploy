@@ -1,12 +1,14 @@
 // main.cpp — 双线程推理主程序（Zero 3W）
 //
 // 线程 A（采集）: 读 IMU（含加速度）+ 读触地 GPIO，刷新共享 latest_state
-// 线程 B（主线程/决策）: 按 control_hz 快照 -> 组装 36 维 -> 前向 -> 12 动作 -> 下行帧(仅脉宽)
+// 线程 B（主线程/决策）: 按 control_hz 快照 -> 组装 38 维 -> 前向 -> 12 动作 -> 下行帧(仅脉宽)
+// 线程 C（遥控，可选）: 读 ELRS 接收机 CRSF 流 -> 通道快照（方向由主线程按最新 yaw 换算）
 //
 // 运行:  ./cpp_deploy [config.yaml]   （默认当前目录 config.yaml）
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cmath>
 #include <thread>
 #include <mutex>
 #include <vector>
@@ -21,6 +23,8 @@
 #include "actuator.h"
 #include "gpio.h"
 #include "axis_calib.h"
+#include "crsf.h"
+#include "rc_input.h"
 
 // ---------- 全局运行标志与共享状态 ----------
 static std::atomic<bool> g_running{true};
@@ -30,6 +34,33 @@ struct SharedState {
     RobotState st;
     bool imu_ok = false;
 };
+
+// ---------- 遥控（ELRS / CRSF）共享 ----------
+struct RcShared {
+    std::mutex mtx;
+    CrsfChannels ch;      // 最近一次合法通道帧快照
+    uint32_t frames = 0;
+};
+
+static uint64_t nowMs() {
+    return (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// ---------- 线程 C：读 CRSF（420k 约 42kB/s，必须独立线程 + 小周期轮询） ----------
+static void rcLoop(Serial* rc, CrsfParser* parser, RcShared* sh, std::atomic<bool>* run) {
+    uint8_t b[256];
+    while (run->load()) {
+        int n = rc->read(b, sizeof(b));
+        if (n > 0) {
+            for (int i = 0; i < n; ++i) parser->feed(b[i]);
+            std::lock_guard<std::mutex> g(sh->mtx);
+            sh->ch = parser->channels();
+            sh->frames = parser->totalFrames();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+}
 
 // ---------- 线程 A：采集 ----------
 static void acquireLoop(Serial* imu, Wt901* wt, ContactGpio* gpio, MountCalib* mount,
@@ -162,6 +193,7 @@ int main(int argc, char** argv) {
     wt.setAccelRange(cfg.getDouble("accel_range_g"));
     wt.setGyroRange(cfg.getDouble("gyro_range_dps"));
     wt.setAngleRange(cfg.getDouble("angle_range_deg"));
+    if (cfg.has("imu_yaw_sign")) wt.setYawSign(cfg.getDouble("imu_yaw_sign"));
 
     // ---- 零偏校准：静止采 N 帧 ----
     std::printf("[calib] 请保持机器人静止，采集零偏...\n");
@@ -200,18 +232,81 @@ int main(int argc, char** argv) {
     double init_len = cfg.getDouble("init_leg_length_m");
     for (int i = 0; i < 12; ++i) sh.st.last_cmd_m[i] = init_len;
 
+    // ---- 默认方向（遥控没接管时用；config 里 cmd_dir_default_deg，缺省 90° = 机体 +y）----
+    {
+        const double D2R = 3.14159265358979323846 / 180.0;
+        double def_deg = cfg.has("cmd_dir_default_deg") ? cfg.getDouble("cmd_dir_default_deg") : 90.0;
+        sh.st.cmd_cos = std::cos(def_deg * D2R);
+        sh.st.cmd_sin = std::sin(def_deg * D2R);
+        std::printf("[init] 默认方向 %.0f°（cmd_cos=%.2f cmd_sin=%.2f）\n",
+                    def_deg, sh.st.cmd_cos, sh.st.cmd_sin);
+        // 38 维 goal 版是等方向训练（cmd_dir 每局 uniform 采样、五项奖励全投影到 cmd_dir），
+        // 所以任何方向都合法；90° 只是与"杆上 = 前进"的操作习惯对齐
+        std::printf("[warn] 首次上电请架空验证方向（策略等方向训练，任意方向都可走）\n");
+    }
+
+    // ---- 遥控方向通道（ELRS 接收机 / CRSF）----
+    RcParams rcp;
+    rcp.ch_x = cfg.has("rc_ch_x") ? cfg.getInt("rc_ch_x") : rcp.ch_x;
+    rcp.ch_y = cfg.has("rc_ch_y") ? cfg.getInt("rc_ch_y") : rcp.ch_y;
+    rcp.inv_x = cfg.has("rc_inv_x") ? cfg.getBool("rc_inv_x") : rcp.inv_x;
+    rcp.inv_y = cfg.has("rc_inv_y") ? cfg.getBool("rc_inv_y") : rcp.inv_y;
+    rcp.ch_kill = cfg.has("rc_ch_kill") ? cfg.getInt("rc_ch_kill") : rcp.ch_kill;
+    rcp.inv_kill = cfg.has("rc_inv_kill") ? cfg.getBool("rc_inv_kill") : rcp.inv_kill;
+    rcp.kill_thresh = cfg.has("rc_kill_thresh") ? cfg.getDouble("rc_kill_thresh") : rcp.kill_thresh;
+    rcp.deadzone = cfg.has("rc_deadzone") ? cfg.getDouble("rc_deadzone") : rcp.deadzone;
+    rcp.center = cfg.has("rc_center") ? cfg.getDouble("rc_center") : rcp.center;
+    rcp.half_range = cfg.has("rc_half_range") ? cfg.getDouble("rc_half_range") : rcp.half_range;
+    rcp.timeout_ms = cfg.has("rc_timeout_ms") ? cfg.getInt("rc_timeout_ms") : rcp.timeout_ms;
+
+    bool rc_enabled = false;
+    bool rc_stop_on_loss = false;
+    RcMapper rc_map;
+    rc_map.init(rcp);
+    Serial rc;
+    CrsfParser rc_parser;
+    RcShared rc_sh;
+
+    if (cfg.has("rc_enable") && cfg.getBool("rc_enable")) {
+        std::string rc_port = cfg.getString("rc_port");
+        int rc_baud = cfg.getInt("rc_baud");
+        std::printf("[init] 遥控串口 %s @ %d（CRSF：%d号=左右, %d号=前后, 急停 %d号/阈值 %.2f）\n",
+                    rc_port.c_str(), rc_baud, rcp.ch_x, rcp.ch_y, rcp.ch_kill, rcp.kill_thresh);
+        try {
+            rc.open(rc_port, rc_baud);
+            rc_enabled = true;
+            std::printf("[init] 遥控串口已打开，等待通道帧...\n");
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[warn] 遥控串口打不开，退回默认方向: %s\n", e.what());
+        }
+        std::string fs = cfg.has("rc_fail_safe") ? cfg.getString("rc_fail_safe") : "hold";
+        rc_stop_on_loss = (fs == "stop");
+        if (!rc_stop_on_loss && fs != "hold")
+            std::fprintf(stderr, "[warn] rc_fail_safe 只认 hold/stop，收到 \"%s\"，按 hold 处理\n", fs.c_str());
+    } else {
+        std::printf("[init] 遥控通道未启用（rc_enable: false），方向固定走上面的默认值\n");
+    }
+
+    const double kill_len = cfg.has("kill_hold_len_m") ? cfg.getDouble("kill_hold_len_m") : 0.03;
+
     double ctrl_hz = cfg.getDouble("control_hz");
     double imu_hz = cfg.getDouble("imu_read_hz");
 
     // ---- 启动采集线程 A ----
     std::thread t(acquireLoop, &imu, &wt, &gpio, &mount, &sh, imu_hz, imu_pos.data(), &g_running);
 
+    // ---- 启动遥控线程 C（可选）----
+    std::thread trc;
+    if (rc_enabled)
+        trc = std::thread(rcLoop, &rc, &rc_parser, &rc_sh, &g_running);
+
+
     std::printf("[run] 启动决策循环 @ %.1f Hz（Ctrl+C 退出）\n", ctrl_hz);
     auto ctrl_period = std::chrono::microseconds((long long)(1e6 / ctrl_hz));
 
     // ---- 决策循环（线程 B）----
     float obs[38];
-    float action[12];
+    float action[12] = {0.0f};   // 冻结时也会被日志读，先清零
     uint16_t pulse[12];
     uint8_t down[DOWN_LEN];
     uint64_t tick = 0;
@@ -226,16 +321,47 @@ int main(int argc, char** argv) {
             snap = sh.st;
         }
 
-        // 组装 38 维 -> 前向 -> 12 动作
-        sb.build(snap, obs);
-        net.forward(obs, action);
+        // ---- 遥控方向：杆 -> 机体系单位向量 -> 世界系指令（用本拍 yaw 预旋转）----
+        RcStick stick;
+        bool freeze = false;
+        uint32_t rc_frames = 0, rc_err = 0;
+        if (rc_enabled) {
+            {
+                std::lock_guard<std::mutex> g(rc_sh.mtx);
+                rc_map.update(rc_sh.ch, nowMs(), stick);
+                rc_frames = rc_sh.frames;
+                rc_err = rc_sh.ch.errors;
+            }
+            if (stick.kill) {
+                freeze = true;                          // 急停通道优先
+            } else if (!stick.fresh && rc_stop_on_loss) {
+                freeze = true;                          // 链路失效 + rc_fail_safe=stop
+            } else if (stick.age_ms < 0.0) {
+                // 从未收到过通道帧（接收机没接/没对频）：保持开机的默认方向，不擅自猜"前进"
+            } else {
+                // fresh，或失效但 hold：都用锁存方向，按当前 yaw 重算世界系
+                bodyDirToWorldCmd(stick.bx, stick.by, snap.yaw, snap.cmd_cos, snap.cmd_sin);
+            }
+        }
 
-        // 动作(m) -> 脉宽(μs) -> 下行帧 -> 写 Arduino
-        for (int i = 0; i < 12; ++i) {
-            double a = action[i];
-            a = std::max(cfg.getDouble("action_low"), std::min(cfg.getDouble("action_high"), a));
-            pulse[i] = act_map.lengthToPulse(a);
-            snap.last_cmd_m[i] = a;   // 更新上一命令（供下帧状态）
+        if (!freeze) {
+            // 组装 38 维 -> 前向 -> 12 动作
+            sb.build(snap, obs);
+            net.forward(obs, action);
+
+            // 动作(m) -> 脉宽(μs) -> 下行帧 -> 写 Arduino
+            for (int i = 0; i < 12; ++i) {
+                double a = action[i];
+                a = std::max(cfg.getDouble("action_low"), std::min(cfg.getDouble("action_high"), a));
+                pulse[i] = act_map.lengthToPulse(a);
+                snap.last_cmd_m[i] = a;   // 更新上一命令（供下帧状态）
+            }
+        } else {
+            // 急停：不跑策略，12 路锁在 kill_hold_len_m（软停；硬停仍要断电/断舵机电源）
+            for (int i = 0; i < 12; ++i) {
+                pulse[i] = act_map.lengthToPulse(kill_len);
+                snap.last_cmd_m[i] = kill_len;
+            }
         }
         buildDownFrame(pulse, down);
         ard.write(down, DOWN_LEN);
@@ -253,16 +379,28 @@ int main(int argc, char** argv) {
                         "cmd=%.0f°  acc=(%.2f,%.2f,%.2f)g  contact=0x%03x\n",
                         (unsigned long long)tick, action[0], snap.roll, snap.pitch, snap.yaw,
                         cmd_deg, snap.ax_g, snap.ay_g, snap.az_g, snap.contact);
+
+            if (rc_enabled) {
+                std::printf("[rc ] stick=(%+.2f,%+.2f) body_dir=(%+.2f,%+.2f) age=%.0fms "
+                            "fresh=%d kill=%d freeze=%d frames=%u err=%u\n",
+                            stick.x, stick.y, stick.bx, stick.by, stick.age_ms,
+                            (int)stick.fresh, (int)stick.kill, (int)freeze, rc_frames, rc_err);
+                if (!stick.fresh)
+                    std::printf("[warn] CRSF %s——按 rc_fail_safe 处理\n",
+                                stick.age_ms < 0 ? "从未收到通道帧" : "通道帧已超时");
+            }
         }
 
         std::this_thread::sleep_until(next);
     }
 
     g_running.store(false);
+    if (trc.joinable()) trc.join();
     if (t.joinable()) t.join();
     gpio.close();
     imu.close();
     ard.close();
+    rc.close();
     std::printf("[exit] 正常退出\n");
     return 0;
 }

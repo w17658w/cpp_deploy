@@ -8,6 +8,7 @@
 #   test_imu        — WT901 IMU 串口测试
 #   test_actuator  — Arduino Mega2560 + 12 路舵机测试
 #   test_gpio       — 12 路触地 GPIO 测试
+#   test_crsf       — ELRS 接收机 CRSF（--selftest 免硬件）
 
 set(TEST_SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 
@@ -15,6 +16,10 @@ set(TEST_SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 set(COMMON_IO
     ${TEST_SRC_DIR}/io/serial.cpp
 )
+if(UNIX)
+    # serial.cpp 的非标波特率路径依赖 serial_bother.cpp
+    list(APPEND COMMON_IO ${TEST_SRC_DIR}/io/serial_bother.cpp)
+endif()
 
 # ---------- test_imu: 只依赖 serial + wt901 ----------
 add_executable(test_imu
@@ -47,6 +52,18 @@ add_executable(test_gpio
 target_include_directories(test_gpio PRIVATE
     ${TEST_SRC_DIR}/perception
 )
+
+# ---------- test_crsf: ELRS 接收机 CRSF（--selftest 不需要硬件） ----------
+add_executable(test_crsf
+    test_crsf.cpp
+    ${COMMON_IO}
+    ${TEST_SRC_DIR}/io/crsf.cpp
+    ${TEST_SRC_DIR}/io/rc_input.cpp
+)
+target_include_directories(test_crsf PRIVATE
+    ${TEST_SRC_DIR}/io
+)
+
 
 # Linux: libgpiod + pthread
 if(UNIX)

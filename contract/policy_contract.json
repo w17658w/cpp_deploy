@@ -36,9 +36,18 @@
     "export_script": "deploy/tools/export_weights.py"
   },
 
+  "cmd_source": {
+    "status": "elrs_crsf",
+    "impl": ["src/io/crsf.h", "src/io/crsf.cpp", "src/io/rc_input.h", "src/io/rc_input.cpp", "src/app/main.cpp"],
+    "note": "方向指令由 ELRS 接收机的 CRSF 通道帧（0x16，420000 8N1）给出：杆 -> 机体系单位向量 b -> 按 IMU yaw 预旋转成世界系 cmd_cos/cmd_sin，state.cpp 再转回 (θ−yaw)。WiFiLink UDP 方案保留未用。",
+    "channels": {"x": "左右轴 CH1，右为正（机体系 +x）", "y": "前后轴 CH2，前为正（机体系 +y，= 训练前进方向）"},
+    "verified": "小鹰 Mode2 右手杆实机标定：上=CH2 1791..1800→θ+90°，下=CH2 174→θ−90°，右=CH1 1811→θ 0°，左=CH1 201→θ 180°；松手两轴回 992→逐轴死区锁存。CH16 为 ELRS 链路质量 LQ，不是杆量。",
+    "limits": "obs 只吃单位向量：推杆幅度被丢弃，无速度维、无停车维；停车只能靠急停通道/断电"
+  },
+
   "cmd_link": {
     "status": "reserved",
-    "note": "WiFiLink UDP 方向通道方案未最终拍板。接口设计见 src/io/cmd_link.h（未提供 .cpp，不参与编译）。未启用时 RobotState.cmd_cos/cmd_sin 保持默认 -1/0（=180°）。",
+    "note": "WiFiLink UDP 方向通道已被上面的 cmd_source（ELRS/CRSF）取代，仅作备选保留。接口设计见 src/io/cmd_link.h（无 .cpp，不参与编译）。",
     "frame_bytes": 6,
     "frame_layout": "0xA5 / 0x01 / seq / int8(cosθ*127) / int8(sinθ*127) / CRC8(poly=0x07) over bytes[0..4]",
     "default_port": 5005,

@@ -18,6 +18,8 @@ add_executable(robot12_deploy
     src/control/actuator.cpp
     src/io/serial.cpp
     src/io/protocol.cpp
+    src/io/crsf.cpp
+    src/io/rc_input.cpp
 )
 
 target_include_directories(robot12_deploy PRIVATE
@@ -32,6 +34,9 @@ target_include_directories(robot12_deploy PRIVATE
 if(UNIX)
     find_package(Threads REQUIRED)
     target_link_libraries(robot12_deploy PRIVATE Threads::Threads)
+
+    # CRSF 420000 是非标波特率，Linux 侧走 termios2 + BOTHER
+    target_sources(robot12_deploy PRIVATE src/io/serial_bother.cpp)
 
     # libgpiod（触地 GPIO 直读）；找不到则编译为 stub（read 恒返回 0）
     find_library(GPIOD_LIBRARY gpiod)
