@@ -1,15 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-SAC_vec_train.py —— 并行（n_envs）SAC 训练脚本（Genesis 批量版）
-==================================================================
-与 SAC-main.py 的关系：
-  * 复用 sac_agent.py / replay_memory.py（零改动）
-  * 训练循环改为向量化：一次推进 N 个环境，批量采样 N 组经验入库
-  * done 的环境在轮内异步重置（reset_dones），环境不空转
-  * 超参数与原 SAC-main.py 保持一致（可对比训练曲线）
+..\..\.venv\Scripts\python.exe SAC_vec_train.py train 6000 8 view
 
-诊断（每 100 轮）：XLS 落盘 scores/avg/test/max_y/alpha/六项分解/外置/回合轨迹/随机基线
-      + PNG 2x4 面板（含随机基线/目标参考线、奖励分解与外置条形、回合内 y(t)/俯仰(t) 轨迹）。
 """
 import os
 import sys
@@ -19,9 +11,9 @@ import torch
 
 from sac_agent import soft_actor_critic_agent
 from replay_memory import ReplayMemory
-from env_genesis_vec import VecRobotEnv
+from env_genesis_vec import VecRobotEnvGoal
 
-# ---------------- 超参数（与原 SAC-main.py 对齐） ----------------
+
 seed = 0
 torch.manual_seed(seed)
 torch.cuda.manual_seed(seed)
@@ -32,9 +24,7 @@ np.random.seed(seed)
 os.environ['PYTHONHASHSEED'] = str(seed)
 device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
-# 命令行：python SAC_vec_train.py <mode> <num_episodes> <n_envs> [view]
-#   mode: train(从零训练) | resume(断点续训) | play(可视化评估)
-#   view: 第 4 参任意非空 → render=True 边训边看（train/resume 模式）
+
 MODE = sys.argv[1].lower() if len(sys.argv) > 1 else 'train'
 N_ENVS = int(sys.argv[3]) if len(sys.argv) > 3 else 8    # 并行环境数
 VIEW = len(sys.argv) > 4                                  # 边训边看开关
@@ -51,8 +41,8 @@ max_steps = 500         # 每轮控制步数（0.125s×500=62.5s/轮；终点改
 num_episodes = int(sys.argv[2]) if len(sys.argv) > 2 else 6000   # 轮数（train/resume=总轮数；play=评估轮数）
 update_steps = N_ENVS   # 每窗梯度更新次数 = 环境数，使更新/样本比 ≈ 1.0（对齐单环境 PyBullet 的 1 更新/样本）
 ACTION_REPEAT = 8       # 动作保持步数：8×0.125s=1s（1Hz 控制；原版 16 步=2s，此处按用户要求改 1Hz）
-test_interval = 10      # 每 10 轮做一次确定性评估（eval）
-test_episodes = 2       # 每次评估跑 2 轮
+test_interval = 20      # 每 20 轮做一次确定性评估（eval）
+test_episodes = 6       # 每次评估跑 6 轮（6×8=48 方向样本，降低 eval 噪声）
 TRACE_INTERVAL = 100    # 捕获回合内轨迹的间隔（与诊断面板同频，画 轨迹y/轨迹俯仰）
 
 CHECKPOINT_PATH = os.path.join('record data - net', 'checkpoint_vec.pth')
@@ -60,8 +50,12 @@ CHECKPOINT_PATH = os.path.join('record data - net', 'checkpoint_vec.pth')
 # ---------------- 环境与智能体 ----------------
 # 课程学习：先 "flat"（平地无障碍）练走路，练好后再改成 "obstacle" 续训翻墙
 TERRAIN = "flat"   # "flat"=平地 | "obstacle"=平地+两个10cm墙 | "wave"=波浪地形（原版）
-env = VecRobotEnv(n_envs=N_ENVS, render=(MODE == 'play' or VIEW), terrain=TERRAIN)
-agent = soft_actor_critic_agent(env_state_dim := 36, env.action_space,
+env = VecRobotEnvGoal(n_envs=N_ENVS, render=(MODE == 'play' or VIEW), terrain=TERRAIN)
+# 训练用 weighted 采样（12 个 30° bin 按权重采样，差 bin 过采样逼探索）；
+# play/评估用 uniform，保持历史 eval 口径可比。
+env.sample_mode = "weighted" if MODE in ("train", "resume") else "uniform"
+SECTOR_DRIFT_DEG = 3.0     # 每训练轮扇区网格整体漂移角度（120 轮转满一圈）
+agent = soft_actor_critic_agent(env_state_dim := 38, env.action_space,
                                 device=device, hidden_size=256, seed=seed,
                                 lr=LEARNING_RATE, gamma=gamma, tau=tau,
                                 alpha=alpha, target_entropy=TARGET_ENTROPY)
@@ -97,6 +91,8 @@ def save_checkpoint(extra="", episode=None, total_steps=None):
         'updates': agent._updates,
         'total_numsteps': total_steps,
         'episode': episode,
+        'best_mean_y': best_mean_y,
+        'bin_weights': env.bin_weights,
     }, CHECKPOINT_PATH + extra)
     print(f"  [save] checkpoint -> {CHECKPOINT_PATH}{extra} (ep {episode}, {total_steps} steps)")
 
@@ -104,7 +100,7 @@ def save_checkpoint(extra="", episode=None, total_steps=None):
 def load_checkpoint(path):
     """加载 checkpoint，返回 (total_numsteps, episode)。失败返回 None。"""
     try:
-        ckpt = torch.load(path, map_location=device)
+        ckpt = torch.load(path, map_location=device, weights_only=False)
         agent.policy.load_state_dict(ckpt['policy'])
         agent.critic.load_state_dict(ckpt['critic'])
         agent.critic_2.load_state_dict(ckpt['critic_2'])
@@ -115,6 +111,10 @@ def load_checkpoint(path):
         agent.critic_optim.load_state_dict(ckpt['critic_optim'])
         agent.alpha_optim.load_state_dict(ckpt['alpha_optim'])
         agent._updates = ckpt.get('updates', 0)
+        global best_mean_y
+        best_mean_y = ckpt.get('best_mean_y', -1.0)
+        if 'bin_weights' in ckpt:
+            env.bin_weights = np.array(ckpt['bin_weights'], dtype=np.float32)
         return ckpt.get('total_numsteps', 0), ckpt.get('episode', 0)
     except (RuntimeError, KeyError) as e:
         print('[load] checkpoint 加载失败（可能结构不匹配）:', e)
@@ -122,15 +122,27 @@ def load_checkpoint(path):
 
 
 def run_eval(n_eps):
-    """确定性评估：跑 n_eps 轮 eval（均值动作、无噪声），返回 (均奖, 6项奖励分解均值, 峰值Y均值)。"""
+    """确定性评估：跑 n_eps 轮 eval（均值动作、无噪声），返回 (均奖, 6项奖励分解均值, 峰值Y均值)。
+
+    评估期间强制 uniform 采样：每局方向全随机，与历史 eval 口径一致；
+    否则会把"12 档固定扇区"的结果当成随机方向成绩，数字虚高。
+
+    返回 4 个值：第 4 个 eval_mean_y 是"8 个随机方向的平均峰值"。
+    为什么需要它：eval_max_y 是 8 环境取最大（"最好那一路"），只要 12 档里
+    有 1 档能走就顶到 4.5，看不出真实覆盖度；平均口径才反映"到底学会几个方向"。
+    """
+    _prev_mode = env.sample_mode
+    env.sample_mode = "uniform"
     total = 0.0
     comp_rounds = []   # 每轮 6 分量
-    maxy_rounds = []   # 每轮峰值 Y
+    maxy_rounds = []   # 每轮峰值 Y（8 环境取最大，历史口径）
+    meany_rounds = []  # 每轮峰值 Y 的 8 环境平均（新增口径，看真实方向覆盖）
     for _ in range(n_eps):
         t_state, _ = env.reset()
         t_r = 0.0
-        comp_r = np.zeros(6, dtype=np.float64)
+        comp_r = np.zeros(5, dtype=np.float64)
         maxy_r = 0.0
+        meany_r = 0.0
         for step in range(max_steps):
             if step % ACTION_REPEAT == 0:
                 t_action = select_actions_batch(t_state, eval=True)
@@ -138,15 +150,46 @@ def run_eval(n_eps):
             t_r += float(t_rewards.mean())
             comp_r += info["reward_comp"].mean(axis=0)
             maxy_r = max(maxy_r, float(info["max_y"].max()))
+            meany_r = max(meany_r, float(info["max_y"].mean()))
             t_state = env.reset_dones(t_dones)
             if np.all(t_dones):
                 break
         total += t_r
         comp_rounds.append(comp_r)
         maxy_rounds.append(maxy_r)
+        meany_rounds.append(meany_r)
+    env.sample_mode = _prev_mode          # 复原训练采样模式
     return (total / n_eps,
-            np.mean(comp_rounds, axis=0) if comp_rounds else np.zeros(6),
-            np.mean(maxy_rounds) if maxy_rounds else 0.0)
+            np.mean(comp_rounds, axis=0) if comp_rounds else np.zeros(5),
+            np.mean(maxy_rounds) if maxy_rounds else 0.0,
+            np.mean(meany_rounds) if meany_rounds else 0.0)
+
+
+def probe_bin_weights(steps=100):
+    """轻量化 12 bin 探测：每 bin 跑 steps 步，返回各 bin 峰值 Y（m）。
+    用确定性均值动作，复用当前 env 的 8 并行环境。"""
+    _prev_mode = env.sample_mode
+    env.sample_mode = "uniform"
+    bin_y = np.zeros(12, dtype=np.float32)
+    for chunk_start in range(0, 12, env.n_envs):
+        chunk = list(range(chunk_start, min(chunk_start + env.n_envs, 12)))
+        n = len(chunk)
+        t_state, _ = env.reset()
+        # 手动把每个 env 的 cmd_dir 设为对应 bin 中心方向
+        for i, b in enumerate(chunk):
+            th = np.deg2rad(b * 30.0)
+            env.cmd_dir[i] = [np.cos(th), np.sin(th)]
+        peak = np.zeros(env.n_envs, dtype=np.float32)
+        for step in range(steps):
+            if step % ACTION_REPEAT == 0:
+                t_action = select_actions_batch(t_state, eval=True)
+            t_next, _r, _d, info = env.step(t_action)
+            peak = np.maximum(peak, info["max_y"])
+            t_state = env.reset_dones(_d)
+        for i, b in enumerate(chunk):
+            bin_y[b] = peak[i]
+    env.sample_mode = _prev_mode
+    return bin_y
 
 
 def _mini_plot(img, x0, y0, x1, y1, data, color, title, hline=None, hlabel=None):
@@ -222,14 +265,14 @@ def _multi_curve(img, x0, y0, x1, y1, curves, labels, colors, title):
     if vmin == vmax:
         vmin -= 1.0
         vmax += 1.0
-    n = max(len(c) for c in curves)
     for ci, c in enumerate(curves):
         c = [float(v) for v in c]
         if len(c) == 0:
             continue
+        n_c = len(c)
         pts = []
         for i, v in enumerate(c):
-            px = x0 + int(i / (n - 1) * (x1 - x0)) if n > 1 else (x0 + x1) // 2
+            px = x0 + int(i / (n_c - 1) * (x1 - x0)) if n_c > 1 else (x0 + x1) // 2
             py = y0 + int((1.0 - (v - vmin) / (vmax - vmin)) * (y1 - y0))
             pts.append((px, py))
         if len(pts) == 1:
@@ -248,15 +291,15 @@ def _multi_curve(img, x0, y0, x1, y1, curves, labels, colors, title):
         lx += tw + 8
 
 
-COMP_LABELS = ["alive", "progress", "distance", "velocity", "fin", "milestone"]
-COMP_COLORS = [(200, 60, 60), (40, 160, 60), (60, 110, 210), (200, 140, 0), (180, 80, 200), (60, 180, 180)]
+COMP_LABELS = ["alive", "progress", "velocity", "milestone", "lateral"]
+COMP_COLORS = [(200, 60, 60), (40, 160, 60), (60, 110, 210), (200, 140, 0), (140, 70, 190)]
 
 
 def write_diagnostics(ep):
     """每 100 轮：写 process_vec_{ep}.xls + 画诊断 PNG（2x4，含参考线/奖励分解/外置/回合轨迹）。
 
     XLS 表：scores / avg_scores / test_scores / max_y / alpha
-          / comp(六项分解,6列) / extras(五项外置,5列) / trace(回合轨迹,4列) / random_base(随机基线)
+          / eval_max_y / eval_mean_y / comp(四项分解,4列) / eval_comp / extras / trace / random_base
     PNG 面板（2x4）：
       Avg(100)｜Test(eval)｜MaxY(m)｜Alpha
       Comp(近100)｜Extras(近100)｜轨迹y(t)｜轨迹俯仰(t)
@@ -283,6 +326,7 @@ def write_diagnostics(ep):
     _sheet('avg_scores', [float(np.mean(scores_array[max(0, i - 99):i + 1])) for i in range(len(scores_array))])
     _sheet('test_scores', test_scores_array)
     _sheet('eval_max_y', eval_max_y_array)
+    _sheet('eval_mean_y', eval_mean_y_array)
     _sheet('max_y', max_y_array)
     _sheet('alpha', alpha_array)
     _sheet_cols('comp', comp_array)
@@ -313,14 +357,15 @@ def write_diagnostics(ep):
     avg_arr = [float(np.mean(scores_array[max(0, i - 99):i + 1])) for i in range(len(scores_array))]
     _mini_plot(img, *cells[0], avg_arr, (200, 60, 60), 'Avg(100)', hline=random_baseline, hlabel='随机基线')
     _mini_plot(img, *cells[1], test_scores_array, (60, 140, 60), 'Test(eval)', hline=random_baseline, hlabel='随机基线')
-    _multi_curve(img, *cells[2], [max_y_array, eval_max_y_array],
-                 ["训练MaxY", "eval确定性Y"], [(200, 140, 0), (0, 120, 200)], 'MaxY(m)')
+    _multi_curve(img, *cells[2], [max_y_array, eval_max_y_array, eval_mean_y_array],
+                 ["训练MaxY", "eval最大", "eval方向均"],
+                 [(200, 140, 0), (0, 120, 200), (120, 80, 170)], 'MaxY(m)')
     _mini_plot(img, *cells[3], alpha_array, (200, 80, 200), 'Alpha')
     comp_np = np.asarray(comp_array, dtype=np.float64)
-    train_curves = [comp_np[:, j] for j in range(6)] if len(comp_np) else [[] for _ in range(6)]
+    train_curves = [comp_np[:, j] for j in range(5)] if len(comp_np) else [[] for _ in range(5)]
     _multi_curve(img, *cells[4], train_curves, COMP_LABELS, COMP_COLORS, 'Comp训练(每点一局)')
     eval_np = np.asarray(eval_comp_array, dtype=np.float64)
-    eval_curves = [eval_np[:, j] for j in range(6)] if len(eval_np) else [[] for _ in range(6)]
+    eval_curves = [eval_np[:, j] for j in range(5)] if len(eval_np) else [[] for _ in range(5)]
     _multi_curve(img, *cells[5], eval_curves, COMP_LABELS, COMP_COLORS, 'Comp_eval(确定性)')
     if trace_buf is not None:
         ty, ta, tp, tr = trace_buf
@@ -362,11 +407,12 @@ scores_deque = []           # 每轮 N 个环境的平均奖励
 scores_array = []           # 每轮均奖（诊断）
 max_y_array = []            # 每轮峰值 Y（诊断）
 test_scores_array = []      # 每 test_interval 轮的 eval 均奖
-eval_comp_array = []        # 每 test_interval 轮 eval 的六项奖励分解 (M,6)
-eval_max_y_array = []       # 每 test_interval 轮 eval 的峰值 Y（确定性）
+eval_comp_array = []        # 每 test_interval 轮 eval 的四项奖励分解 (M,4)
+eval_max_y_array = []       # 每 test_interval 轮 eval 的峰值 Y（确定性，8 环境取最大）
+eval_mean_y_array = []      # 每 test_interval 轮 eval 的峰值 Y 的 8 环境平均（真实覆盖度）
 alpha_array = []            # 每 100 轮的 alpha
-best_max_y = 0.0            # 已存档最佳峰值 Y
-comp_array = []             # 每轮六项奖励分解均值 (ep,6)
+best_mean_y = -1.0          # 已存档最佳 eval_mean_y 滑动均值（-1=未评估过）
+comp_array = []             # 每轮四项奖励分解均值 (ep,4)
 extra_array = []            # 每轮五项外置诊断均值 (ep,5)
 random_scores = []          # 随机探索期每轮均奖（用于随机基线）
 random_baseline = None      # 随机基线：首个非随机轮结束后固定
@@ -401,8 +447,9 @@ if MODE == 'play':
 
 states, _ = env.reset()
 for i_episode in range(start_episode, num_episodes + 1):
+    env.sample_mode = "grid"      # 每轮开训前钉住训练采样模式（防止 eval 中途异常残留 uniform）
     episode_reward = np.zeros(N_ENVS, dtype=np.float32)
-    ep_comp = np.zeros((N_ENVS, 6), dtype=np.float32)   # 六项奖励分解累计（alive/progress/distance/velocity/fin/milestone）
+    ep_comp = np.zeros((N_ENVS, 5), dtype=np.float32)   # 五项奖励分解累计（alive/progress/velocity/milestone/lateral）
     ep_extra = np.zeros((N_ENVS, 5), dtype=np.float32)  # 五项外置诊断累计（不进总奖励）
     max_y_this = np.zeros(N_ENVS, dtype=np.float32)
     in_random = total_numsteps < start_steps            # 本轮是否处于随机探索阶段（随机基线）
@@ -445,7 +492,8 @@ for i_episode in range(start_episode, num_episodes + 1):
         if np.all(dones):
             break
 
-    # 每轮结束：全部重置进入下一轮
+    # 每轮结束：先漂移扇区相位，再全部重置进入下一轮
+    env.advance_phase(SECTOR_DRIFT_DEG)   # 扇区网格整体慢漂，长期覆盖全圆
     states, _ = env.reset()
 
     # 统计
@@ -467,15 +515,7 @@ for i_episode in range(start_episode, num_episodes + 1):
         trace_buf = (np.asarray(trace_y, dtype=np.float32), np.asarray(trace_act, dtype=np.float32),
                      np.asarray(trace_pitch, dtype=np.float32), np.asarray(trace_roll, dtype=np.float32))
 
-    # best 存档：本轮峰值 Y 创新高
-    if max_y_array[-1] > best_max_y:
-        best_max_y = max_y_array[-1]
-        try:
-            torch.save({'policy': agent.policy.state_dict(), 'critic': agent.critic.state_dict()},
-                       f"record data - net/vec_weights_best_ep{i_episode}_{best_max_y:.2f}.pth")
-            print(f"  [best] 峰值 Y 新高 {best_max_y:.3f}m @ ep{i_episode}")
-        except Exception as e:
-            print("  [warn] best 保存失败:", repr(e))
+    # best 存档改到 eval 块里（用 eval_mean_y 滑动均值，见下方）
 
     if i_episode % 10 == 0 or i_episode == 1:
         s = int(time.time() - time_start)
@@ -486,12 +526,35 @@ for i_episode in range(start_episode, num_episodes + 1):
 
     # 确定性评估（eval）：每 test_interval 轮
     if i_episode % test_interval == 0:
-        avg_test, eval_comp, eval_max_y = run_eval(test_episodes)
+        avg_test, eval_comp, eval_max_y, eval_mean_y = run_eval(test_episodes)
         test_scores_array.append(avg_test)
         eval_comp_array.append(eval_comp)
         eval_max_y_array.append(eval_max_y)
-        print(f"  [eval] ep{i_episode} 确定性均奖 {avg_test:8.2f}")
+        eval_mean_y_array.append(eval_mean_y)
+        print(f"  [eval] ep{i_episode} 确定性均奖 {avg_test:8.2f} | "
+              f"峰值方向max {eval_max_y:5.2f}m | 方向均 {eval_mean_y:5.2f}m")
+        # best 存档：最近 3 次 eval_mean_y 滑动均值创新高才存
+        if len(eval_mean_y_array) >= 1:
+            window = eval_mean_y_array[-3:]
+            cur_sliding = float(np.mean(window))
+            if cur_sliding > best_mean_y:
+                best_mean_y = cur_sliding
+                os.makedirs('record data - net', exist_ok=True)
+                try:
+                    torch.save({'policy': agent.policy.state_dict(), 'critic': agent.critic.state_dict()},
+                               f"record data - net/vec_weights_best_ep{i_episode}_{best_mean_y:.2f}.pth")
+                    print(f"  [best] eval_mean_y 滑动均值新高 {best_mean_y:.3f}m @ ep{i_episode}")
+                except Exception as e:
+                    print("  [warn] best 保存失败:", repr(e))
         states, _ = env.reset()   # eval 结束后恢复训练初始状态
+
+        # 轻量化 12 bin 探测，更新差 bin 采样权重
+        bin_y = probe_bin_weights(steps=200)
+        new_w = np.where(bin_y < 1.5, 3.0, 1.0).astype(np.float32)
+        env.bin_weights = new_w
+        lit = int(np.sum(bin_y > 2.0))
+        print(f"  [bin] 12 bin 探测: 点亮 {lit}/12 | "
+              + " ".join(f"{i*30:3d}°:{bin_y[i]:.1f}" for i in range(12)))
 
     if i_episode % 20 == 0:   # 每 20 轮存一次 checkpoint（方便断点续训，不丢进度）
         save_checkpoint(episode=i_episode, total_steps=total_numsteps)
@@ -508,8 +571,8 @@ for i_episode in range(start_episode, num_episodes + 1):
             write_diagnostics(i_episode)
             comp_last = np.mean(np.asarray(comp_array)[-100:], axis=0)
             extra_last = np.mean(np.asarray(extra_array)[-100:], axis=0)
-            print("  [diag] 六项均: " + " | ".join(f"{n}={v:.2f}" for n, v in
-                  zip(["alive", "progress", "distance", "velocity", "fin", "milestone"], comp_last)))
+            print("  [diag] 五项均: " + " | ".join(f"{n}={v:.2f}" for n, v in
+                  zip(["alive", "progress", "velocity", "milestone", "lateral"], comp_last)))
             print("  [diag] 外置均: " + " | ".join(f"{n}={v:.2f}" for n, v in
                   zip(["force", "x_line", "height", "back", "partial"], extra_last)))
             if random_baseline is not None:

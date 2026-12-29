@@ -35,6 +35,7 @@ runs/
 training/record data - */
 training/*.log
 training/*_out.txt
+training/*.out
 training/_cell_*.json
 training/_cell_*.txt
 

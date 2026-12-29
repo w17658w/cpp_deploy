@@ -7,7 +7,7 @@ Genesis 物理引擎 + 手写 SAC（`sac_agent.py`）训练 12 腿棱柱腿机�
 | 文件 | 作用 |
 |---|---|
 | `SAC_vec_train.py` | 训练入口（`train`/`resume`/`play` 三种模式，向量化并行） |
-| `env_genesis_vec.py` | Genesis 环境（平地/障碍地形、奖励、34 维状态） |
+| `env_genesis_vec.py` | Genesis 环境（平地/障碍地形、奖励、38 维状态含目标方向） |
 | `sac_agent.py` | 手写 SAC（Actor/Critic/Alpha 自动调温） |
 | `replay_memory.py` | 经验回放缓冲 |
 | `requirements.txt` | pip 依赖清单 |
@@ -60,6 +60,32 @@ python SAC_vec_train.py train 6000 8
 python SAC_vec_train.py resume 6000 8
 python SAC_vec_train.py play 5 1
 ```
+
+## 38 维状态与目标方向
+
+`env_genesis_vec.py` 的状态是 38 维（36 维旧版见 git 历史）：
+
+| 段 | 含义 |
+|---|---|
+| `[0:12]` | 上一命令腿长归一化 `2*(cmd-0.05)/0.1` |
+| `[12:15]` | roll / pitch / yaw（机体系 rad） |
+| `[15:18]` | 角速度（机体系 rad/s） |
+| `[18:30]` | 12 腿触地 0/1 |
+| `[30:33]` | 比力（机体系，g） |
+| `[33:36]` | 本步三欧拉角增量（wrapped） |
+| `[36:38]` | **目标方向** `[cos(θ_cmd−yaw), sin(θ_cmd−yaw)]` |
+
+`[36:38]` 的取法：每局 reset 时 `cmd_dir` 从 `uniform(0, 2π)` 采样
+（`sample_mode="uniform"`），五项奖励 alive / progress / velocity / milestone /
+lateral 全部投影到 `cmd_dir` 坐标系。所以策略是**等方向**训练的——任意方向都能走，
+没有固定 +y 的偏置；方向对子只带方向、不带速度幅度。
+
+部署端对应实现：`deploy/src/control/state.cpp` 组装 `[36:38]`，
+`deploy/src/io/rc_input.*` 把遥控杆转成方向，契约见 `contract/policy_contract.json`。
+训练产物 `models/actor_goal38.bin`（38 维布局，81968 floats）已入库。
+
+注意：`robot_params.yaml` 里 `urdf_file: urdf/sphere_robot_aligned.urdf` 是**相对路径，
+按当前工作目录解析**；仓库里的 URDF 与网格在 `assets/robot12/` 下。
 
 ## 训练产物
 
