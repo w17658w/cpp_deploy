@@ -2,24 +2,43 @@
 #include "state.h"
 
 #include <cmath>
-#include <algorithm>
+
 void StateBuilder::init(double leg_mid, double leg_span) {
     mid_ = leg_mid;
     span_ = leg_span;
 }
 
-void StateBuilder::resetMotion() {
-    has_prev_ = false;
-}
-
 static double wrapPi(double a) {
     const double PI = 3.14159265358979323846;
-    while (a >  PI) a -= 2.0 * PI;
+    while (a >= PI) a -= 2.0 * PI;
     while (a < -PI) a += 2.0 * PI;
     return a;
 }
 
-void StateBuilder::build(const RobotState& s, float obs[38]) {
+void MotionWindow::update(uint64_t time_ms, RobotState& s) {
+    constexpr uint64_t window_ms = 125;
+    // 首帧、时间回退、过长的采样间隔都不能与旧样本做差。
+    if (!history_.empty() && (time_ms < history_.back().time_ms ||
+                            time_ms - history_.back().time_ms > window_ms))
+        history_.clear();
+    if (!history_.empty() && time_ms == history_.back().time_ms) history_.pop_back();
+    history_.push_back({time_ms, {s.roll, s.pitch, s.yaw}});
+    s.motion_change.fill(0);
+    if (time_ms - history_.front().time_ms < window_ms) return;
+
+    // 插值到 t-125 ms。跨 ±π 时沿最短角距离插值，避免接缝处跳变。
+    const uint64_t target = time_ms - window_ms;
+    while (history_.size() > 2 && history_[1].time_ms <= target) history_.pop_front();
+    const auto& a = history_[0];
+    const auto& b = history_[1];
+    const double ratio = double(target - a.time_ms) / double(b.time_ms - a.time_ms);
+    for (int i = 0; i < 3; ++i) {
+        const double past = a.angles[i] + ratio * wrapPi(b.angles[i] - a.angles[i]);
+        s.motion_change[i] = wrapPi(history_.back().angles[i] - past);
+    }
+}
+
+void StateBuilder::build(const RobotState& s, float obs[38]) const {
     // [0..11] 命令腿长归一化（-R 无位置反馈，用上一命令）
     for (int i = 0; i < 12; ++i)
         obs[i] = (float)(2.0 * (s.last_cmd_m[i] - mid_) / span_);
@@ -43,14 +62,8 @@ void StateBuilder::build(const RobotState& s, float obs[38]) {
     obs[31] = (float)s.ay_g;
     obs[32] = (float)s.az_g;
 
-    // [33..35] 三欧拉角原始弧度变化（带正负，wrapped 到 (-π,π]）
-    if (has_prev_) {
-        obs[33] = (float)wrapPi(s.roll  - prev_roll_);
-        obs[34] = (float)wrapPi(s.pitch - prev_pitch_);
-        obs[35] = (float)wrapPi(s.yaw   - prev_yaw_);
-    } else {
-        obs[33] = obs[34] = obs[35] = 0.0f;
-    }
+    // [33..35] 由采集线程按训练的时间窗口计算。
+    for (int i = 0; i < 3; ++i) obs[33 + i] = (float)s.motion_change[i];
 
     // [36..37] 目标方向【相对机体系】：把世界系 (cosθ, sinθ) 用 yaw 旋转成机体系
     // 与 env_genesis_vec.py 的 _get_state() 一致：
@@ -62,10 +75,4 @@ void StateBuilder::build(const RobotState& s, float obs[38]) {
         obs[36] = (float)(s.cmd_cos * cy + s.cmd_sin * sy);
         obs[37] = (float)(s.cmd_sin * cy - s.cmd_cos * sy);
     }
-
-    // 更新上一帧姿态
-    prev_roll_ = s.roll;
-    prev_pitch_ = s.pitch;
-    prev_yaw_ = s.yaw;
-    has_prev_ = true;
 }

@@ -1,4 +1,4 @@
-// mlp.h — SAC Actor 前向推理（43 -> 256 -> 256 -> 24，取前 12 维均值）
+// mlp.h — SAC Actor 前向推理（38 -> 256 -> 256 -> 24，取前 12 维均值）
 //
 // 权重布局（与 export_weights.py 导出顺序一致，全 float32）:
 //   W1[hidden*obs] b1[hidden] W2[hidden*hidden] b2[hidden] W3[out*hidden] b3[out] scale[act] bias[act]
@@ -10,7 +10,7 @@
 
 class Mlp {
 public:
-    // 设置维度（通常 obs=43, hidden=256, action=12）
+    // 设置维度（通常 obs=38, hidden=256, action=12）
     void init(int obs_dim, int hidden_dim, int action_dim);
 
     // 从 .bin 加载权重；失败返回 false

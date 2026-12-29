@@ -27,7 +27,11 @@ void Mlp::init(int obs_dim, int hidden_dim, int action_dim) {
 static bool readFloats(FILE* f, std::vector<float>& v, size_t n) {
     v.resize(n);
     if (n == 0) return true;
-    return fread(v.data(), sizeof(float), n, f) == n;
+    if (fread(v.data(), sizeof(float), n, f) != n) return false;
+    for (float x : v) {
+        if (!std::isfinite(x)) return false;
+    }
+    return true;
 }
 
 bool Mlp::load(const std::string& path) {
